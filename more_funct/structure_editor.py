@@ -42,7 +42,13 @@ def _vesta_lattice(lattice):
     c_z = math.sqrt(max(0.0, c**2 - c_x**2 - c_y**2))
     return PmgLattice(np.array([a_vec, b_vec, [c_x, c_y, c_z]]))
 
-def _draw_supercell_boxes(view, lattice_matrix, sx, sy, sz):
+def _draw_supercell_boxes(view, lattice_matrix, sx, sy, sz, cell_radius=0.0):
+    """Draw the unit cell (and its repeats) as edges.
+
+    ``cell_radius`` > 0 draws each edge as a cylinder of that radius (Å), so the
+    thickness is visible: WebGL ignores ``linewidth`` in most browsers and lines
+    are always 1 px. With 0 the thin 1 px lines are used.
+    """
     a, b, c = lattice_matrix[0], lattice_matrix[1], lattice_matrix[2]
     edge_pairs = [(0,1),(2,3),(4,5),(6,7),(0,2),(1,3),(4,6),(5,7),(0,4),(1,5),(2,6),(3,7)]
     for i in range(sx):
@@ -53,11 +59,17 @@ def _draw_supercell_boxes(view, lattice_matrix, sx, sy, sz):
                 color = "black" if (i == 0 and j == 0 and k == 0) else "gray"
                 for e0, e1 in edge_pairs:
                     s, en = corners[e0], corners[e1]
-                    view.addLine({
+                    spec = {
                         "start": {"x": float(s[0]),  "y": float(s[1]),  "z": float(s[2])},
                         "end":   {"x": float(en[0]), "y": float(en[1]), "z": float(en[2])},
-                        "color": color, "linewidth": 1.5,
-                    })
+                        "color": color,
+                    }
+                    if cell_radius > 0:
+                        spec.update({"radius": float(cell_radius), "fromCap": 1, "toCap": 1})
+                        view.addCylinder(spec)
+                    else:
+                        spec["linewidth"] = 1.5
+                        view.addLine(spec)
 
 def _d_spacing(lattice_matrix, h, k, l):
     recip = 2 * np.pi * np.linalg.inv(lattice_matrix).T
@@ -719,7 +731,7 @@ def _render_py3dmol(atoms, structure, base_atom_size, show_lattice_vectors,
                     show_bonds=False, bonds_pbc=True, bond_tolerance=1.15,
                     bond_radius=0.08, show_bond_lengths=False, roll_key=None,
                     show_partial_occ=False, fill_boundary=False, repeat=(1, 1, 1),
-                    polyhedra=None, show_abc_arrows=True):
+                    polyhedra=None, show_abc_arrows=True, cell_radius=0.02):
 
     active_orient = None
     show_success  = False
@@ -956,10 +968,7 @@ def _render_py3dmol(atoms, structure, base_atom_size, show_lattice_vectors,
             )
 
     if np.linalg.det(raw_lm) > 1e-6 and show_lattice_vectors:
-        if sx == 1 and sy == 1 and sz == 1:
-            add_box(view, display_lm, color="black", linewidth=2)
-        else:
-            _draw_supercell_boxes(view, display_lm, sx, sy, sz)
+        _draw_supercell_boxes(view, display_lm, sx, sy, sz, cell_radius=cell_radius)
         for vec, raw_vec, col, lbl in zip(
             [display_lm[0], display_lm[1], display_lm[2]] if show_abc_arrows else [],
             [raw_lm[0],     raw_lm[1],     raw_lm[2]],
@@ -1721,7 +1730,11 @@ def run_structure_editor(uploaded_files):
 
         viz_left, viz_right = st.columns([1, 3])
         with viz_left:
-            base_atom_size = st.slider("Atom size", 1, 30, 10, key=f"se_atom_size_{selected_file}")
+            _size_col, _cellw_col = st.columns(2)
+            base_atom_size = _size_col.slider("Atom size", 1, 30, 10, key=f"se_atom_size_{selected_file}")
+            cell_thickness = _cellw_col.slider(
+                "Cell line thickness", 0, 10, 2, key=f"se_cell_thick_{selected_file}",
+                help="Thickness of the unit-cell edges (0 = thinnest 1-pixel lines).")
             _lv_col, _arr_col = st.columns(2)
             show_lv     = _lv_col.checkbox("Show lattice vectors & cell", value=True,  key=f"se_show_lv_{selected_file}")
             hide_abc    = _arr_col.checkbox("Hide a, b, c arrows", value=False, key=f"se_hide_abc_{selected_file}",
@@ -1974,6 +1987,7 @@ def run_structure_editor(uploaded_files):
                 roll_key=f"orient_roll_deg_se_{selected_file}",
                 show_partial_occ=True, fill_boundary=fill_corners,
                 repeat=repeat, polyhedra=poly_data,
+                cell_radius=cell_thickness * 0.01,
             )
             if poly_data:
                 # one table per distinct analysis (the atom selection does
