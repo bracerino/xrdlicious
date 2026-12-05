@@ -23,11 +23,13 @@ def show_xrdlicious_roadmap():
 #### Improved Database Search / Adding More Databases
 * ✅ Add search by keywords, space groups, ids... in database queries.
 * ✅ Add search in MC3D database.
+* ✅ Add search in Alexandria database (PBE and PBEsol).
 * ⏳Potentially add additional databases.
 
 #### Expanded Correction Factors & Peak Shapes
 * ✅ Add more peak shape functions (Lorentzian, Pseudo-Voigt).
-* ⏳ Introduce preferred orientation and basic absorption corrections.
+* ✅ Introduce preferred orientation (March-Dollase).
+* ⏳ Introduce basic absorption corrections.
 * ✅ Instrumental broadening - introduce Caglioti formula.
 * ✅ Calculate and apply peak shifts due to sample displacement error.
 
@@ -161,7 +163,7 @@ def about_app():
             "diffraction**, **structure inspection and editing**, and **XRD "
             "data conversion** — all from uploaded crystal structures "
             "(**CIF, POSCAR, LMP, XSF, XYZ**) or files fetched directly from "
-            "the **Materials Project**, **AFLOW**, **COD**, or **MC3D** "
+            "the **Materials Project**, **AFLOW**, **COD**, **MC3D**, or **Alexandria** "
             "databases.\n\n"
             "Pick one or more tools from the **sidebar**, upload structures "
             "(or grab them from a database), then configure and run."
@@ -243,6 +245,7 @@ def show_citation_section():
             [M. Esters et al., aflow.org: A web ecosystem of databases, software and tools, Comput. Mater. Sci. 216, 111808 (2023)](https://www.sciencedirect.com/science/article/pii/S0927025622005195?casa_token=crrT7T_7vKoAAAAA:7UQbszQokpBT04i8kBqyN9JPXhaLf7ydlwuZen0taWZPXDx46zuYMPeaCJKeznY-BKKczMLzvw). 
             - **Crystallography Open Database (COD)** [S. Gražulis et al., Crystallography Open Database – an open-access collection of crystal structures, J. Appl. Crystallogr. 42, 726 (2009)](https://journals.iucr.org/j/issues/2009/04/00/kk5039/index.html).
             - **Materials Cloud Three-Dimensional Structure Database (MC3D)** [S. P. Huber et al., MC3D: The materials cloud computational database of experimentally known stoichiometric inorganics, Digital Discovery 5, 1114 (2026)](https://pubs.rsc.org/en/content/articlehtml/2026/dd/d5dd00415b).
+            - **Alexandria** [J. Schmidt et al., Machine-Learning-Assisted Determination of the Global Zero-Temperature Phase Diagram of Materials, Adv. Mater. 35, 2210788 (2023)](https://doi.org/10.1002/adma.202210788), [J. Schmidt et al., Improving machine-learning models in materials science through large datasets, Mater. Today Phys. 48, 101560 (2024)](https://doi.org/10.1016/j.mtphys.2024.101560).
         - **Important**: Always check the structure's original entry link in the database for any **associated publication** to cite.
 
         ---

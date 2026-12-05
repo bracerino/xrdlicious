@@ -38,7 +38,7 @@ _SKIP_PREFIXES = (
     "_user_settings",     # bookkeeping of this module itself
     "FormSubmitter:",     # internal Streamlit keys
     "$",
-    "mp_", "cod_", "aflow_", "mc3d_",   # database search results / selections
+    "mp_", "cod_", "aflow_", "mc3d_", "alexandria_",   # database search results / selections
     "latfit_peaktext",    # per-file peak lists
     "se_lat_",            # per-file lattice edits
     "_pageview",

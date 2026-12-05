@@ -24,6 +24,7 @@ _DB_KEYS: dict[str, str] = {
     "AFLOW":             "aflow_options",
     "COD":               "cod_options",
     "MC3D":              "mc3d_options",
+    "Alexandria":        "alexandria_options",
 }
 
 _DB_COLORS: dict[str, str] = {
@@ -31,6 +32,7 @@ _DB_COLORS: dict[str, str] = {
     "AFLOW":             "#00838F",   # teal
     "COD":               "#2E7D32",   # green
     "MC3D":              "#6A1B9A",   # purple
+    "Alexandria":        "#C62828",   # red
 }
 
 _DB_ICONS: dict[str, str] = {
@@ -38,6 +40,7 @@ _DB_ICONS: dict[str, str] = {
     "AFLOW":             "💠",
     "COD":               "🟢",
     "MC3D":              "🟣",
+    "Alexandria":        "🔴",
 }
 
 _CRYSTAL_SYSTEMS: list[str] = [
@@ -465,6 +468,60 @@ def _render_mc3d(sort_by: str, cs_filter: str) -> None:
         )
 
 
+def _render_alexandria(sort_by: str, cs_filter: str) -> None:
+    raw     = st.session_state.get("alexandria_options", [])
+    options = sort_structure_options(raw, sort_by, cs_filter)
+    structs = st.session_state.get("alexandria_structures", {})
+    infos   = st.session_state.get("alexandria_info", {})
+
+    _count_badge(len(options), len(raw), "Alexandria", cs_filter)
+    if not options:
+        st.info("No structures match the selected crystal system filter.")
+        return
+
+    _selection_prompt("Alexandria", len(options))
+    selected  = st.selectbox("Select a structure:", options, key="alexandria_sel_disp",
+                             label_visibility="collapsed")
+    alex_id   = selected.split(",")[-1].strip()
+    structure = structs.get(alex_id)
+
+    if structure is None:
+        st.warning("Structure data not found in session – please search again.")
+        return
+
+    info    = infos.get(alex_id, {})
+    func    = info.get("functional", "PBE")
+    formula = structure.composition.reduced_formula
+    _render_structure_card(
+        structure, "Alexandria",
+        title   = f"{formula} · {alex_id} ({func})",
+        link_md = (f"[Open in the Alexandria OPTIMADE API ↗](https://alexandria.icams.rub.de/"
+                   f"{func.lower()}/v1/structures/{alex_id})"),
+    )
+    e1, e2, e3, _ = st.columns(4)
+    if info.get("e_hull") is not None:
+        e1.metric("Energy above hull", f"{info['e_hull'] * 1000:.0f} meV/atom")
+    if info.get("e_form") is not None:
+        e2.metric("Formation energy", f"{info['e_form']:.3f} eV/atom")
+    if info.get("band_gap") is not None:
+        e3.metric("Band gap", f"{info['band_gap']:.2f} eV")
+
+    file_name = re.sub(r'[\\/:"*?<>|]+', '_', f"{alex_id}_{formula}.cif")
+    col_add, col_dl, _ = st.columns([1, 1, 2])
+    with col_add:
+        if st.button("➕ Add to workspace", key="alexandria_add", width="stretch"):
+            st.session_state.full_structures[file_name] = structure
+            _push_cif_to_uploads(file_name, str(CifWriter(structure, symprec=0.01)))
+            check_structure_size_and_warn(structure, file_name)
+            st.success("✅ Added from Alexandria!")
+    with col_dl:
+        st.download_button(
+            "💾 Download CIF", type="primary",
+            data=str(CifWriter(structure, symprec=0.01)),
+            file_name=file_name, mime="chemical/x-cif",
+            key="alexandria_dl", width="stretch",
+        )
+
 
 def _selection_prompt(db_name: str, n: int) -> None:
     """Render a prominent, color-coded banner that draws the eye to the
@@ -519,6 +576,7 @@ _RENDERERS = {
     "AFLOW":             _render_aflow,
     "COD":               _render_cod,
     "MC3D":              _render_mc3d,
+    "Alexandria":        _render_alexandria,
 }
 
 
@@ -534,7 +592,7 @@ def show_database_results() -> None:
         all_options.extend(st.session_state.get(_DB_KEYS[db], []))
 
     st.markdown(
-        '<hr style="border:none;height:4px;background:linear-gradient(to right,#1565C0,#00838F,#2E7D32,#6A1B9A);border-radius:4px;margin:22px 0 16px 0;">',
+        '<hr style="border:none;height:4px;background:linear-gradient(to right,#1565C0,#00838F,#2E7D32,#6A1B9A,#C62828);border-radius:4px;margin:22px 0 16px 0;">',
         unsafe_allow_html=True,
     )
 
@@ -544,7 +602,8 @@ def show_database_results() -> None:
         .st-key-mp_sel_disp [data-testid="stSelectbox"] [role="group"],
         .st-key-aflow_sel_disp [data-testid="stSelectbox"] [role="group"],
         .st-key-cod_sel_disp [data-testid="stSelectbox"] [role="group"],
-        .st-key-mc3d_sel_disp [data-testid="stSelectbox"] [role="group"] {
+        .st-key-mc3d_sel_disp [data-testid="stSelectbox"] [role="group"],
+        .st-key-alexandria_sel_disp [data-testid="stSelectbox"] [role="group"] {
             border: 2px solid #1e3a8a;
             border-radius: 0 0 9px 9px;
             height: auto;

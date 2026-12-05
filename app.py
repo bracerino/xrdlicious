@@ -596,7 +596,7 @@ render_cif_repair_notes(st.sidebar)
 
 # Then in Streamlit main block
 # display_structure_types()
-show_database_search = st.checkbox("🗃️ Enable **database search** (MP, AFLOW, COD, MC3D)",
+show_database_search = st.checkbox("🗃️ Enable **database search** (MP, AFLOW, COD, MC3D, Alexandria)",
                                    value=False, )
 # Define button colors
 buttons_colors()
@@ -620,8 +620,8 @@ if show_database_search:
         with cols:
             db_choices = st.multiselect(
                 "Select Database(s)",
-                options=["Materials Project", "AFLOW", "COD", "MC3D"],
-                default=["Materials Project", "AFLOW", "COD", "MC3D"],
+                options=["Materials Project", "AFLOW", "COD", "MC3D", "Alexandria"],
+                default=["Materials Project", "AFLOW", "COD", "MC3D", "Alexandria"],
                 help="Choose which databases to search for structures. You can select multiple databases."
             )
 
@@ -629,7 +629,7 @@ if show_database_search:
                 st.warning("Please select at least one database to search.")
 
             st.markdown("**Maximum number of structures to be found in each database (for improving performance):**")
-            col_limits = st.columns(4)
+            col_limits = st.columns(5)
 
             search_limits = {}
             if "Materials Project" in db_choices:
@@ -656,6 +656,18 @@ if show_database_search:
                         "MC3D Limit:", min_value=1, max_value=2000, value=300, step=10,
                         help="Maximum results from MC3D"
                     )
+            if "Alexandria" in db_choices:
+                with col_limits[4]:
+                    search_limits["Alexandria"] = st.number_input(
+                        "Alexandria Limit:", min_value=1, max_value=2000, value=300, step=10,
+                        help="Maximum results from Alexandria"
+                    )
+                alexandria_functional = st.radio(
+                    "Alexandria dataset:", ["PBE", "PBEsol"], horizontal=True,
+                    key="alexandria_functional",
+                    help="PBE contains several times more structures. PBEsol lattice "
+                         "parameters are usually closer to experiment, which matters "
+                         "for comparing calculated and measured diffraction patterns.")
 
         with cols2:
             search_mode = st.radio(
@@ -676,8 +688,8 @@ if show_database_search:
             elif search_mode == "Structure ID":
                 structure_ids = st.text_area(
                     "Enter Structure IDs (one per line):",
-                    value="mp-5229\ncod_1512124\naflow:010158cb2b41a1a5\nmc3d-82734",
-                    help="Enter structure IDs. Examples:\n- Materials Project: mp-5229\n- COD: cod_1512124 (with cod_ prefix)\n- AFLOW: aflow:010158cb2b41a1a5 (AUID format)"
+                    value="mp-5229\ncod_1512124\naflow:010158cb2b41a1a5\nmc3d-82734\nagm003157609",
+                    help="Enter structure IDs. Examples:\n- Materials Project: mp-5229\n- COD: cod_1512124 (with cod_ prefix)\n- AFLOW: aflow:010158cb2b41a1a5 (AUID format)\n- MC3D: mc3d-82734\n- Alexandria: agm003157609"
                 )
 
             elif search_mode == "Space Group + Elements":
@@ -1131,6 +1143,89 @@ if show_database_search:
 
                                 st.write(traceback.format_exc())
                                 st.session_state.mc3d_options = []
+                    elif db_choice == "Alexandria":
+                        alex_limit = search_limits.get("Alexandria", 300)
+                        alex_func = st.session_state.get("alexandria_functional", "PBE")
+                        with st.spinner(f"Searching **the Alexandria database ({alex_func})** (limit: {alex_limit}), please wait. 😊"):
+                            results, alex_more = [], False
+                            st.session_state.alexandria_options = []
+                            st.session_state.alexandria_structures = {}
+                            st.session_state.alexandria_info = {}
+                            try:
+                                def _alex_elements_filter(els):
+                                    els = sorted(set(els))
+                                    quoted = ",".join(f'"{e}"' for e in els)
+                                    return f"elements HAS ALL {quoted} AND nelements={len(els)}"
+
+                                alex_filter = None
+                                if search_mode == "Elements":
+                                    els = [el.strip() for el in search_query.split() if el.strip()]
+                                    if not els:
+                                        st.warning("Please select elements for the Alexandria search.")
+                                    else:
+                                        alex_filter = _alex_elements_filter(els)
+                                elif search_mode == "Space Group + Elements":
+                                    if not selected_elements:
+                                        st.warning("Please select elements for the Alexandria space group search.")
+                                    else:
+                                        alex_filter = (_alex_elements_filter(selected_elements)
+                                                       + f" AND _alexandria_space_group={int(space_group_number)}")
+                                elif search_mode in ("Formula", "Search Mineral"):
+                                    if search_mode == "Search Mineral" and not selected_mineral:
+                                        st.warning("Please select a mineral structure for the Alexandria search.")
+                                    elif not formula_input.strip():
+                                        st.warning("Please enter a chemical formula for the Alexandria search.")
+                                    else:
+                                        try:
+                                            alex_formula = alexandria_reduced_formula(formula_input)
+                                            alex_filter = f'chemical_formula_reduced="{alex_formula}"'
+                                            if search_mode == "Search Mineral":
+                                                alex_filter += f" AND _alexandria_space_group={int(space_group_number)}"
+                                        except Exception as fe:
+                                            st.warning(f"Alexandria: could not parse the formula '{formula_input}': {fe}")
+                                elif search_mode == "Structure ID":
+                                    alex_ids = [l.strip() for l in structure_ids.split("\n")
+                                                if l.strip().lower().startswith("agm")]
+                                    for alex_id in alex_ids:
+                                        res = get_alexandria_structure_by_id(alex_id, alex_func)
+                                        if res:
+                                            results.append(res)
+                                        else:
+                                            st.warning(f"Alexandria: structure {alex_id} not found.")
+
+                                if alex_filter:
+                                    results, alex_more = search_alexandria_optimade(
+                                        alex_filter, limit=alex_limit, functional=alex_func)
+
+                                if results:
+                                    # Most stable (lowest energy above hull) first.
+                                    results.sort(key=lambda r: (r["e_hull"] is None, r["e_hull"] or 0.0))
+                                    for res in results:
+                                        alex_id = res["id"]
+                                        structure = res["structure"]
+                                        sg_number = res["sg_number"]
+                                        if not sg_number:
+                                            sg_number = SpacegroupAnalyzer(structure).get_space_group_number()
+                                        sg_symbol = SPACE_GROUP_SYMBOLS.get(sg_number, f"SG#{sg_number}")
+                                        st.session_state.alexandria_structures[alex_id] = structure
+                                        st.session_state.alexandria_info[alex_id] = {
+                                            "e_hull": res["e_hull"], "e_form": res["e_form"],
+                                            "band_gap": res["band_gap"], "functional": alex_func,
+                                        }
+                                        hull_txt = (f", E_hull {res['e_hull'] * 1000:.0f} meV/atom"
+                                                    if res["e_hull"] is not None else "")
+                                        st.session_state.alexandria_options.append(
+                                            f"{res['formula']} ({sg_symbol} #{sg_number}), "
+                                            f"{len(structure)} atoms{hull_txt}, {alex_id}")
+                                    found_summary.append((
+                                        f"Alexandria ({alex_func}, via OPTIMADE)",
+                                        len(st.session_state.alexandria_options),
+                                        "more" if alex_more else None))
+                                elif alex_filter or search_mode == "Structure ID":
+                                    st.warning("No matching structures found in Alexandria.")
+                            except Exception as e:
+                                st.warning(f"Alexandria search failed: {e}")
+                                st.session_state.alexandria_options = []
                     elif db_choice == "COD":
                         cod_limit = search_limits.get("COD", 50)
                         with st.spinner(f"Searching **the COD database** (limit: {cod_limit}), please wait. 😊"):
@@ -1281,7 +1376,9 @@ if show_database_search:
                     _lines = []
                     for _db, _n, _total in found_summary:
                         _line = f"- **{_db}:** {_n} structure{'s' if _n != 1 else ''}"
-                        if _total:
+                        if _total == "more":
+                            _line += " (more results available; increase the limit to see more)"
+                        elif _total:
                             _line += f" (first {_n} of {_total} results; increase the limit to see more)"
                         _lines.append(_line)
                     _n_all = sum(n for _, n, _ in found_summary)
@@ -1891,5 +1988,5 @@ st.markdown("""
 
 This project uses several open-source tools and datasets. We gratefully acknowledge their authors: **[Matminer](https://github.com/hackingmaterials/matminer)** Licensed under the [Modified BSD License](https://github.com/hackingmaterials/matminer/blob/main/LICENSE). **[Pymatgen](https://github.com/materialsproject/pymatgen)** Licensed under the [MIT License](https://github.com/materialsproject/pymatgen/blob/master/LICENSE).
  **[ASE (Atomic Simulation Environment)](https://gitlab.com/ase/ase)** Licensed under the [GNU Lesser General Public License (LGPL)](https://gitlab.com/ase/ase/-/blob/master/COPYING.LESSER). **[Py3DMol](https://pypi.org/project/py3Dmol/)** Licensed under the [BSD-3-Clause License](https://github.com/3dmol/3Dmol.js/blob/master/LICENSE). **[Materials Project](https://next-gen.materialsproject.org/)** Data from the Materials Project is made available under the [Creative Commons Attribution 4.0 International License (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). **[AFLOW](http://aflow.org)** Licensed under the [GNU General Public License (GPL)](https://www.gnu.org/licenses/gpl-3.0.html)
- **[Crystallography Open Database (COD)](https://www.crystallography.net/cod/)** under the CC0 license. **[Materials Cloud three-dimensional crystals database (MC3D)](https://www.materialscloud.org/mc3d)** Data is made available under the [Creative Commons Attribution 4.0 International License (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
+ **[Crystallography Open Database (COD)](https://www.crystallography.net/cod/)** under the CC0 license. **[Materials Cloud three-dimensional crystals database (MC3D)](https://www.materialscloud.org/mc3d)** Data is made available under the [Creative Commons Attribution 4.0 International License (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). **[Alexandria](https://alexandria.icams.rub.de/)** Data is made available under the [Creative Commons Attribution 4.0 International License (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 """)

@@ -441,6 +441,115 @@ def search_mc3d_optimade(query_params, limit=300):
     return []
 
 
+ALEXANDRIA_ENDPOINTS = {
+    "PBE": "https://alexandria.icams.rub.de/pbe/v1/structures",
+    "PBEsol": "https://alexandria.icams.rub.de/pbesol/v1/structures",
+}
+_ALEXANDRIA_FIELDS = ",".join([
+    "lattice_vectors", "cartesian_site_positions", "species_at_sites", "species",
+    "chemical_formula_reduced", "nsites", "_alexandria_space_group",
+    "_alexandria_hull_distance", "_alexandria_formation_energy_per_atom",
+    "_alexandria_band_gap",
+])
+
+
+def alexandria_reduced_formula(formula_input):
+    """Formula in the OPTIMADE `chemical_formula_reduced` convention used by
+    Alexandria: elements in alphabetical order, integer counts, no '1'
+    (e.g. 'Sr Ti O3' -> 'O3SrTi', 'NaCl' -> 'ClNa')."""
+    from pymatgen.core import Composition
+    comp = Composition(str(formula_input).replace(" ", "")).reduced_composition
+    parts = []
+    for el in sorted(comp.elements, key=lambda e: e.symbol):
+        n = comp[el]
+        if abs(n - round(n)) > 1e-6:
+            raise ValueError(f"Non-integer amount of {el} in '{formula_input}'")
+        n = int(round(n))
+        parts.append(el.symbol + (str(n) if n != 1 else ""))
+    return "".join(parts)
+
+
+def _alexandria_entry_to_result(entry):
+    """Convert one Alexandria OPTIMADE entry to the search-result dict."""
+    from pymatgen.core import Structure, Lattice
+    attrs = entry["attributes"]
+    # species_at_sites holds species *names*; map them to chemical symbols.
+    name_to_el = {sp["name"]: sp["chemical_symbols"][0]
+                  for sp in (attrs.get("species") or [])
+                  if sp.get("chemical_symbols")}
+    species = [name_to_el.get(s, s) for s in attrs["species_at_sites"]]
+    structure = Structure(Lattice(attrs["lattice_vectors"]), species,
+                          attrs["cartesian_site_positions"],
+                          coords_are_cartesian=True)
+    return {
+        "id": entry["id"],
+        "structure": structure,
+        "formula": structure.composition.reduced_formula,
+        "sg_number": attrs.get("_alexandria_space_group"),
+        "e_hull": attrs.get("_alexandria_hull_distance"),
+        "e_form": attrs.get("_alexandria_formation_energy_per_atom"),
+        "band_gap": attrs.get("_alexandria_band_gap"),
+    }
+
+
+def search_alexandria_optimade(filter_str, limit=300, functional="PBE", timeout=60):
+    """Query the Alexandria OPTIMADE API.
+
+    ``filter_str`` is an OPTIMADE filter, e.g.
+    ``'elements HAS ALL "Na","Cl" AND nelements=2'``. Results are paged (100
+    per request) until ``limit`` is reached. Returns ``(results, more)`` where
+    ``more`` tells whether the database holds further matches beyond ``limit``.
+    """
+    import requests
+    url = ALEXANDRIA_ENDPOINTS.get(functional, ALEXANDRIA_ENDPOINTS["PBE"])
+    params = {"filter": filter_str, "page_limit": min(100, int(limit)),
+              "response_fields": _ALEXANDRIA_FIELDS}
+    results, more = [], False
+    while url and len(results) < limit:
+        response = requests.get(url, params=params, timeout=timeout)
+        response.raise_for_status()
+        data = response.json()
+        truncated = False
+        for entry in data.get("data", []):
+            if len(results) >= limit:
+                truncated = True
+                break
+            try:
+                results.append(_alexandria_entry_to_result(entry))
+            except Exception:
+                continue
+        # Only the last page fetched decides whether matches remain.
+        more = truncated or bool(data.get("meta", {}).get("more_data_available"))
+        # The "next" link already carries the filter and paging parameters.
+        url = (data.get("links") or {}).get("next")
+        if isinstance(url, dict):
+            url = url.get("href")
+        params = None
+    return results, more
+
+
+def get_alexandria_structure_by_id(alex_id, functional="PBE", timeout=60):
+    """Fetch one Alexandria entry (e.g. 'agm003157609'). The selected dataset
+    is tried first, then the other one. Returns the result dict or None."""
+    import requests
+    alex_id = alex_id.strip()
+    order = [functional] + [f for f in ALEXANDRIA_ENDPOINTS if f != functional]
+    for func in order:
+        try:
+            response = requests.get(
+                ALEXANDRIA_ENDPOINTS[func],
+                params={"filter": f'id="{alex_id}"',
+                        "response_fields": _ALEXANDRIA_FIELDS},
+                timeout=timeout)
+            response.raise_for_status()
+            entries = response.json().get("data", [])
+            if entries:
+                return _alexandria_entry_to_result(entries[0])
+        except Exception:
+            continue
+    return None
+
+
 def get_mc3d_structure_by_id(mc3d_id):
 
     import requests
