@@ -1733,8 +1733,7 @@ def run_structure_editor(uploaded_files):
             _size_col, _cellw_col = st.columns(2)
             base_atom_size = _size_col.slider("Atom size", 1, 30, 10, key=f"se_atom_size_{selected_file}")
             cell_thickness = _cellw_col.slider(
-                "Cell line thickness", 0, 10, 2, key=f"se_cell_thick_{selected_file}",
-                help="Thickness of the unit-cell edges (0 = thinnest 1-pixel lines).")
+                "Cell line thickness", 0, 10, 2, key=f"se_cell_thick_{selected_file}")
             _lv_col, _arr_col = st.columns(2)
             show_lv     = _lv_col.checkbox("Show lattice vectors & cell", value=True,  key=f"se_show_lv_{selected_file}")
             hide_abc    = _arr_col.checkbox("Hide a, b, c arrows", value=False, key=f"se_hide_abc_{selected_file}",
