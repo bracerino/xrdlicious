@@ -32,7 +32,7 @@ _DB_COLORS: dict[str, str] = {
     "AFLOW":             "#00838F",   # teal
     "COD":               "#2E7D32",   # green
     "MC3D":              "#6A1B9A",   # purple
-    "Alexandria":        "#C62828",   # red
+    "Alexandria":        "#A16207",   # amber / gold
 }
 
 _DB_ICONS: dict[str, str] = {
@@ -40,7 +40,7 @@ _DB_ICONS: dict[str, str] = {
     "AFLOW":             "💠",
     "COD":               "🟢",
     "MC3D":              "🟣",
-    "Alexandria":        "🔴",
+    "Alexandria":        "🟡",
 }
 
 _CRYSTAL_SYSTEMS: list[str] = [
@@ -592,7 +592,7 @@ def show_database_results() -> None:
         all_options.extend(st.session_state.get(_DB_KEYS[db], []))
 
     st.markdown(
-        '<hr style="border:none;height:4px;background:linear-gradient(to right,#1565C0,#00838F,#2E7D32,#6A1B9A,#C62828);border-radius:4px;margin:22px 0 16px 0;">',
+        '<hr style="border:none;height:4px;background:linear-gradient(to right,#1565C0,#00838F,#2E7D32,#6A1B9A,#A16207);border-radius:4px;margin:22px 0 16px 0;">',
         unsafe_allow_html=True,
     )
 
