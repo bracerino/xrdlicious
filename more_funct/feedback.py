@@ -155,19 +155,12 @@ _CHECKBOX_CSS = """
 
 _BUTTON_CSS = """
 <style>
-/* a glow about once every 15 s, still the rest of the time */
-@keyframes fb-pulse {
-    0%   { box-shadow: 0 0 0 0 rgba(158, 42, 58, 0.7); }
-    7%   { box-shadow: 0 0 0 14px rgba(158, 42, 58, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(158, 42, 58, 0); }
-}
 .st-key-__KEY__ button {
     background: linear-gradient(135deg, #b8394b, #9e2a3a) !important;
     border: 1px solid #d4d4d8 !important;
     color: #ffffff !important;
     border-radius: 999px !important;
     padding: 0.45rem 1.2rem !important;
-    animation: fb-pulse 15s ease-out infinite;
 }
 .st-key-__KEY__ button:hover {
     background: linear-gradient(135deg, #9e2a3a, #7a1f2c) !important;
