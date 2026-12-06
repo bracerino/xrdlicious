@@ -216,7 +216,9 @@ intro_ctx = (
 _update_note = update_note_html() if IS_LOCAL else ""
 
 with intro_ctx:
-    st.markdown(
+    from more_funct.feedback import render_feedback_button
+    with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+        st.markdown(
         f"""
         <div style="display:flex; align-items:center; flex-wrap:wrap; gap:16px; margin-bottom:8px;">
             <h4 style="margin:0;">
@@ -242,8 +244,9 @@ with intro_ctx:
             {_update_note}
         </div>
         """,
-        unsafe_allow_html=True
-    )
+        unsafe_allow_html=True, width="content"
+        )
+        render_feedback_button()
     st.markdown(
         """
         <hr style="border: none; height: 6px; background-color: #9e2a3a; border-radius: 8px; margin: 20px 0;">
