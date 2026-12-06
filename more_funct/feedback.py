@@ -69,7 +69,7 @@ def _send(answers: dict, reply_to: str | None):
         server.send_message(msg)
 
 
-@st.dialog("📝 Help us improve XRDlicious")
+@st.dialog("📝 Help us improve XRDlicious", width="medium")
 def _feedback_dialog():
     if st.session_state.get("feedback_sent"):
         st.success("Thank you, your feedback was already sent! 🙏")
@@ -80,20 +80,25 @@ def _feedback_dialog():
         "and how to improve it. 🙏"
     )
 
-    name = st.text_input("Name *", max_chars=MAX_SHORT, key="fb_name")
+    name_col, email_col = st.columns(2)
+    with name_col:
+        name = st.text_input("Name *", max_chars=MAX_SHORT, key="fb_name")
+    with email_col:
+        email = st.text_input(f"E-mail {OPTIONAL}", max_chars=MAX_SHORT, key="fb_email")
     institution = st.text_input("Institution *", max_chars=MAX_SHORT, key="fb_institution")
     st.html(_CHECKBOX_CSS)
     st.markdown("**What do you use the app for?** (select all that apply)")
-    usage = [
-        option for i, option in enumerate(USAGE_OPTIONS)
-        if st.checkbox(option, value=(i == 0), key=f"fb_use_{i}")
-    ]
+    usage = []
+    use_cols = st.columns(2)
+    for i, option in enumerate(USAGE_OPTIONS):
+        with use_cols[i % 2]:
+            if st.checkbox(option, value=(i == 0), key=f"fb_use_{i}"):
+                usage.append(option)
     other = st.text_area(
         f"Other uses, comments, ideas or feature requests {OPTIONAL}",
         max_chars=MAX_TEXT,
         key="fb_comments",
     )
-    email = st.text_input(f"E-mail {OPTIONAL}", max_chars=MAX_SHORT, key="fb_email")
 
     if st.button("Send", type="primary", width="stretch"):
         email = email.strip()
