@@ -21,11 +21,12 @@ import streamlit as st
 USAGE_OPTIONS = [
     "Calculating powder XRD/ND diffractograms",
     "Structure visualization",
-    "Interactive data plot",
+    "Searching in crystal structure databases",
     "Calculation of (P)RDF",
     "File format and data format conversion",
     "Fitting lattice parameters",
     "Calculation of equivalent planes",
+    "Interactive data plot",
 ]
 
 MAX_SHORT = 200
