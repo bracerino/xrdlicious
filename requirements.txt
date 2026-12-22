@@ -16,3 +16,4 @@ requests==2.32.5
 maggma==0.72.0 
 emmet-core==0.86.4
 xrd-rust==0.3.4
+orjson>=3.8

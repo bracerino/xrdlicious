@@ -1,0 +1,45 @@
+name: Browser build and GitHub Pages
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'rust-ui/**'
+      - '.github/workflows/pages.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo test --locked --release --manifest-path rust-ui/Cargo.toml
+      - run: python3 rust-ui/build.py
+      - name: Test the static workspace
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8113 --bind 127.0.0.1 --directory rust-ui/target/site &
+          server=$!
+          trap 'kill "$server"' EXIT
+          node rust-ui/tests/browser.cjs
+      - uses: actions/upload-pages-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          path: rust-ui/target/site
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - uses: actions/deploy-pages@v4
+        id: deployment

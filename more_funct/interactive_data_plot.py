@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objs as go
 import streamlit as st
+from more_funct.rust_ui import chart as rust_chart
 
 from helpers import (auto_normalize_and_stack_plots, reset_layout,
                      read_pattern_dataframe)
@@ -1015,7 +1016,10 @@ def render_interactive_data_plot(user_pattern_file):
             fig_interactive.update_xaxes(range=[x_axis_min, x_axis_max])
 
         with plot_placeholder.container():
-            st.plotly_chart(fig_interactive)
+            if customize_layout or fix_x_axis:
+                st.plotly_chart(fig_interactive)
+            else:
+                rust_chart(fig_interactive, "interactive")
 
         st.markdown("### 💾 Download Processed Data")
         delimiter_label_to_value = {

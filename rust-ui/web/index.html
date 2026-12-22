@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XRDlicious · Crystal workspace</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div id="shell">
+<aside>
+  <h1><svg viewBox="0 0 40 42" width="36" fill="none" stroke="#264aa0" stroke-width="2">
+    <path d="M20 3 36 12 36 30 20 39 4 30 4 12Z M4 12 20 21 36 12 M20 21V39"/>
+    <g fill="#ad3047" stroke="none"><circle cx="20" cy="3" r="3"/><circle cx="4" cy="12" r="3"/><circle cx="20" cy="21" r="4"/><circle cx="36" cy="30" r="3"/></g>
+  </svg>XRDlicious</h1>
+  <h3>Structure files</h3>
+  <label class="upload">+ Import CIF<input id="cif" type="file" accept=".cif" multiple></label>
+  <div id="files"></div>
+  <h3>Experimental data</h3>
+  <label class="upload">+ Import XY or CSV<input id="xy" type="file" accept=".xy,.csv,.dat,.txt" multiple></label>
+  <div id="patterns"></div>
+  <hr>
+  <button id="example">Load SrTiO₃ example</button>
+  <p>Files stay in this browser tab. Download your edits before leaving.</p>
+  <hr>
+  <a href="https://rdf-xrd-calculator.streamlit.app/" target="_blank" rel="noopener">Open full calculator ↗</a>
+  <p>Database search, refinement, converters, advanced profiles and more.</p>
+  <a href="https://prdf-xrdlicious.streamlit.app/" target="_blank" rel="noopener">(P)RDF calculator ↗</a>
+  <footer><a href="https://github.com/bracerino/xrdlicious">Source &amp; citation</a> · <a href="pymatgen-LICENSE.txt">pymatgen data</a></footer>
+</aside>
+<main>
+<header>
+  <div class="row"><button id="sidebar" aria-label="Toggle sidebar">☰</button><h2 id="title">Crystal workspace</h2><small>Rust · WebAssembly</small></div>
+  <nav class="row">
+    <button id="structure" class="active">Structure modification</button>
+    <button id="diffraction">Powder diffraction</button>
+    <button id="data">Interactive data plot</button>
+  </nav>
+</header>
+<div id="message" role="alert">Loading workspace…</div>
+<section id="editor" hidden>
+  <div class="row controls">
+    <button id="edit" aria-pressed="false">✎ Edit atoms</button>
+    <button id="undo" title="Ctrl+Z" disabled>↶ Undo</button><button id="redo" title="Ctrl+Shift+Z" disabled>↷ Redo</button>
+    <button id="revert" title="Return to the structure as loaded. Undo brings your edits back." disabled>Revert all</button>
+    <button id="reset" title="Fit the current unit cell and reset rotation">Reset view</button>
+      <div class="row geometry">
+        <button id="bonds" aria-pressed="false">Bonds</button>
+        <button id="octahedra" title="Show coordination polyhedra" aria-pressed="false">Polyhedra</button>
+      </div>
+    <button id="download" class="push">↓ CIF</button>
+    <button id="apply" class="primary" hidden>Apply edits</button>
+  </div>
+  <div class="split">
+    <div id="work">
+    <div class="viewport">
+      <canvas id="canvas" aria-label="Crystal projection"></canvas>
+      <div id="candidate" hidden></div>
+      <output id="cellChange" aria-label="Lattice change from the original cell" hidden></output>
+      <div id="legend" class="row"></div>
+      <output id="geometryInfo" hidden></output>
+      <button id="groupBadge" title="Space group. Open the Symmetry tab." hidden></button>
+      <div class="zoom"><button id="plus" aria-label="Zoom in">+</button><button id="minus" aria-label="Zoom out">−</button>
+        <button class="axis" data-axis="0" title="View along the a axis">a</button><button class="axis" data-axis="1" title="View along the b axis">b</button><button class="axis" data-axis="2" title="View along the c axis">c</button></div>
+    </div>
+    <section id="live" hidden>
+      <div class="row">
+        <h3>Live powder pattern</h3>
+        <span id="status" class="push" role="status"></span>
+      </div>
+      <div class="row chartTools">
+        <button id="original" class="series-key" aria-pressed="true" title="Show or hide the original pattern">Original</button>
+        <button id="edited" class="series-key" aria-pressed="true" title="Show or hide the edited pattern">Edited</button>
+        <span class="toolGroup push">
+          <button id="indices" aria-pressed="true" title="Label peaks with their reflection indices">hkl</button>
+          <button id="weak" aria-pressed="false" title="Zoom to relative intensities from 0 to 10. Click again for the full scale.">Weak peaks</button>
+          <button id="liveFit" title="Show the full angle and intensity range">Reset axes</button>
+        </span>
+      </div>
+      <div class="preview-frame">
+        <canvas id="preview" aria-label="Original and edited diffraction patterns"></canvas>
+      </div>
+      <div class="gesture-hint">Drag to zoom · Shift-drag to pan · Double-click to reset</div>
+      <div class="row comparison">
+        <div id="peakSummary" class="chips"></div>
+        <label id="trackLabel" class="push" hidden title="Compare each reflection with itself after the lattice changes. Turn off to compare by 2θ position only."><input id="track" type="checkbox" checked> Follow shifted peaks</label>
+      </div>
+      <details id="peakDetails">
+        <summary>Compare peak values</summary>
+        <div class="peak-scroll">
+          <table id="peakTable"><thead><tr><th>hkl</th><th>2θ (°)</th><th class="shift">Δ2θ (°)</th><th>Original</th><th>Edited</th><th>Change</th></tr></thead>
+            <tbody id="peakRows"></tbody></table>
+        </div>
+        <div class="row tableFoot">
+          <span class="key added">▲ New</span><span class="key missing">▲ Lost</span>
+          <span id="peakLimit">Click a row to zoom</span>
+          <button id="peakCsv" class="push" title="Save every row in the current view">↓ CSV</button>
+        </div>
+        <small id="peakHelp"></small>
+      </details>
+      <div class="row" id="radiation">
+        <select id="source" aria-label="Preview radiation"><option>XRD</option><option>ND</option></select>
+        <select id="waveSource" aria-label="Wavelength preset"></select>
+        <label>λ (Å) <input type="number" step="0.0001" value="1.7889" id="wave"></label>
+        <label>2θ (°) <input type="number" aria-label="Preview minimum" value="20" id="start"> – <input type="number" aria-label="Preview maximum" value="125" id="end"></label>
+      </div>
+      <div id="description"><span id="normalization">Both patterns use the original maximum as 100.</span> Single wavelength, exact cell, no profile corrections.</div>
+    </section>
+    </div>
+    <div id="inspector">
+      <div id="tabs" role="tablist" aria-label="Editor settings">
+        <button role="tab" data-panel="atomPanel">Atoms</button>
+        <button role="tab" data-panel="cellPanel">Cell</button>
+        <button role="tab" data-panel="symmetryPanel">Symmetry</button>
+        <button role="tab" data-panel="bondPanel">Bonds</button>
+        <button role="tab" data-panel="polyPanel">Polyhedra</button>
+        <button role="tab" data-panel="viewPanel">View</button>
+      </div>
+      <div id="atomPanel" class="panel">
+      <select id="site" aria-label="Atomic site"></select>
+      <div class="fields" id="coords"></div>
+      <select id="component" hidden aria-label="Species on mixed site"></select>
+      <div id="species" class="row"></div>
+      <div id="nearest" role="status" hidden></div>
+      <div class="row" id="actions" hidden>
+        <button id="add">Add site</button>
+        <button id="remove" title="Delete the selected site and all its periodic copies">Delete atom</button>
+        <button id="place" class="primary" hidden>Place atom</button>
+        <button id="cancel" hidden>Cancel</button>
+      </div>
+      <div id="placementHelp" hidden>Drag the outlined atom, click a position or enter coordinates. Rotate the cell and drag again to adjust depth.</div>
+      <label id="wrapLabel" hidden><input type="checkbox" id="wrap" checked> <span id="wrapText">Wrap into cell after drag</span></label>
+        <label id="togetherLabel" hidden title="Move, change, add or delete all symmetry-equivalent atoms at once"><input type="checkbox" id="together"> Edit equivalent atoms together</label>
+      </div>
+      <div id="cellPanel" class="panel" hidden>
+        <label id="constraint"><input id="lock" type="checkbox" checked> Keep lattice symmetry</label>
+        <div id="system"></div><div id="parameters" class="fields"></div>
+        <small>Lengths in Å, angles in degrees. Choose Edit atoms to change them.</small>
+      </div>
+      <div id="symmetryPanel" class="panel" hidden>
+        <h4>Current space group</h4>
+        <output id="groupNow">…</output>
+        <div id="groupNote"></div>
+        <label class="inlineRange">Tolerance <select id="symprec" aria-label="Symmetry tolerance">
+          <option value="0.001">0.001 Å (strict)</option>
+          <option value="0.01" selected>0.01 Å</option>
+          <option value="0.05">0.05 Å</option>
+          <option value="0.1">0.1 Å</option>
+          <option value="0.2">0.2 Å (loose)</option>
+        </select></label>
+        <div id="symmetryDetails" hidden>
+          <button id="snap" class="action" disabled></button>
+          <small id="snapNote"></small>
+          <h4>Independent sites</h4>
+          <div class="orbitScroll"><table><thead><tr><th>Element</th><th>Wyckoff</th><th>Site sym.</th><th>Atoms</th></tr></thead><tbody id="orbits"></tbody></table></div>
+        </div>
+        <small>Updated after every edit. A larger tolerance ignores larger deviations.</small>
+      </div>
+      <div id="bondPanel" class="panel" hidden>
+        <label class="switch"><input id="bondsOn" type="checkbox"> Show bonds</label>
+        <div class="pair">
+          <label>First element<select id="bondA"></select></label>
+          <label>Second element<select id="bondB"></select></label>
+        </div>
+        <label class="inlineRange">Cutoff × <output id="scaleValue">1.15</output>
+          <input id="tolerance" type="range" min="0.8" max="1.5" step="0.01" value="1.15">
+        </label>
+        <label class="inlineRange">Radius <output id="radiusValue">0.08</output> Å
+          <input id="bondRadius" type="range" min="0.02" max="0.25" step="0.01" value="0.08">
+        </label>
+        <label><input id="lengths" type="checkbox"> Show bond lengths (Å)</label>
+        <label><input id="extend" type="checkbox"> Extend to atoms outside the cell</label>
+        <label><input id="allContacts" type="checkbox"> Include all contacts within the cutoff</label>
+        <small>The cutoff multiplies the sum of the covalent radii.</small>
+      </div>
+      <div id="polyPanel" class="panel" hidden>
+        <label class="switch"><input id="polyOn" type="checkbox"> Show polyhedra</label>
+        <div id="setList" role="list"></div>
+        <button id="addSet">+ Add polyhedra around another atom</button>
+        <div id="setForm">
+          <h4 id="setTitle"></h4>
+          <div class="pair">
+            <label>Central atom<select id="center"></select></label>
+            <label>Neighbours<select id="ligand"></select></label>
+          </div>
+          <div class="segmented" role="group" aria-label="Which central atoms">
+            <button id="scopeAll">All atoms</button><button id="scopeChosen">Only chosen atoms</button>
+          </div>
+          <div id="chooser" hidden>
+            <small id="pickHint">Tick atoms, or click them in the structure.</small>
+            <div id="centerList"></div>
+          </div>
+          <label>Neighbour search<select id="shellMethod">
+            <option value="nearest">Nearest shell</option>
+            <option value="fixed">Fixed cutoff</option>
+          </select></label>
+          <label class="inlineRange" id="windowLabel">Window × <output id="windowValue">1.45</output>
+            <input id="shellWindow" type="range" min="1.05" max="3" step="0.05" value="1.45">
+          </label>
+          <label class="inlineRange">Cutoff <output id="cutoffValue">3.60</output> Å
+            <input id="octCutoff" type="range" min="0.5" max="8" step="0.05" value="3.6">
+          </label>
+          <label class="inlineRange">Opacity <output id="opacityValue">0.25</output>
+            <input id="octOpacity" type="range" min="0.05" max="1" step="0.05" value="0.25">
+          </label>
+          <small id="shellHint"></small>
+        </div>
+        <hr>
+        <label><input id="complete" type="checkbox" checked> Show connected atoms outside the cell</label>
+        <div id="shapes"></div>
+      </div>
+      <div id="viewPanel" class="panel" hidden>
+        <label><input id="images" type="checkbox" checked> Repeat atoms on cell corners, edges and faces</label>
+        <label><input id="labels" type="checkbox"> Atom labels</label>
+        <label class="inlineRange">Atom size <input type="range" min="5" max="40" value="21" id="radius"></label>
+        <h4>Crystallographic orientation</h4>
+        <div class="presets">
+          <button data-hkl="1 0 0" data-up="0 0 1">a* (100)</button><button data-hkl="0 1 0" data-up="1 0 0">b* (010)</button><button data-hkl="0 0 1" data-up="0 1 0">c* (001)</button>
+        </div>
+        <div class="indexRow"><span>Facing you (h k l)</span>
+          <input id="oh" type="number" step="1" value="0" aria-label="h"><input id="ok" type="number" step="1" value="0" aria-label="k"><input id="ol" type="number" step="1" value="1" aria-label="l"></div>
+        <div class="indexRow"><span>Upward [u v w]</span>
+          <input id="ou" type="number" step="1" value="0" aria-label="u"><input id="ov" type="number" step="1" value="1" aria-label="v"><input id="ow" type="number" step="1" value="0" aria-label="w"></div>
+        <label class="inlineRange">Roll <output id="rollValue">0°</output>
+          <input id="roll" type="range" min="-180" max="180" step="1" value="0"></label>
+        <button id="orient" class="action">Apply orientation</button>
+        <div id="orientNote" role="status"></div>
+        <details id="matrixBox"><summary>Orientation matrix</summary><pre id="matrix"></pre></details>
+      </div>
+    </div>
+  </div>
+  <p id="hint"></p>
+</section>
+<section id="graph" hidden>
+  <div id="settings" class="row">
+    <label>Radiation<select id="type"><option>XRD</option><option>ND</option></select></label>
+    <label>Source<select id="lambdaSource"></select></label>
+    <label>λ (Å)<input type="number" id="lambda" step="0.0001" value="1.7889"></label>
+    <label>Min 2θ (°)<input type="number" id="lo" value="20"></label>
+    <label>Max 2θ (°)<input type="number" id="hi" value="125"></label>
+    <button class="primary" id="calculate">Calculate</button>
+    <button id="savePeaks">↓ Peaks XY</button>
+  </div>
+  <div class="row controls">
+    <button id="fit">Reset axes</button><button id="png">↓ PNG</button>
+    <span id="readout"></span>
+  </div>
+  <div class="viewport"><canvas id="chart" aria-label="Interactive pattern chart"></canvas></div>
+  <div id="traces" class="row"></div>
+  <p id="chartHelp">Scroll to zoom · Drag to pan · Double-click to reset · Select a series to hide it</p>
+  <p id="note"></p>
+</section>
+</main></div>
+</body></html>

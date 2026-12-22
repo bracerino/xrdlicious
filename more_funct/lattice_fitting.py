@@ -15,6 +15,7 @@ mirroring the common instrumental parameters used in Rietveld refinement.
 """
 
 import io
+import re
 import time
 
 import numpy as np
@@ -22,9 +23,13 @@ import pandas as pd
 import plotly.graph_objs as go
 import streamlit as st
 from scipy.signal import find_peaks
-from scipy.optimize import least_squares, differential_evolution, dual_annealing
+from scipy.optimize import (
+    curve_fit, differential_evolution, dual_annealing, least_squares,
+    linear_sum_assignment,
+)
+from scipy.stats import qmc
 from pymatgen.core import Lattice, Structure
-from pymatgen.analysis.diffraction.xrd import XRDCalculator
+from pymatgen.analysis.diffraction.xrd import WAVELENGTHS, XRDCalculator
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from helpers import load_structure, get_full_conventional_structure_diffra
@@ -188,7 +193,11 @@ def _predict_reflections(structure, wavelength_A, tt_min, tt_max):
         if hkl == (0, 0, 0):
             continue
         refl.append({"hkl": hkl, "two_theta": float(x), "d": float(d),
-                     "intensity": float(y)})
+                     "intensity": float(y),
+                     "families": [tuple(int(round(v)) for v in
+                                        (h["hkl"] if len(h["hkl"]) == 3 else
+                                         (h["hkl"][0], h["hkl"][1], h["hkl"][3])))
+                                  for h in hg]})
     # Normalise intensities to 100 for display.
     imax = max((r["intensity"] for r in refl), default=0.0)
     if imax > 0:
@@ -232,191 +241,538 @@ def _index_peaks(obs_two_theta, reflections, tol_deg):
     return rows
 
 
+# --------------------------------------------------------- peak positions
+def _alpha2_ratio(preset):
+    """λ(Kα2)/λ(Kα1) for a Kα1 preset such as "Copper (CuKa1)", else None."""
+    found = re.search(r"\(([A-Z][a-z]?)Ka1\)", preset or "")
+    if not found:
+        return None
+    el = found.group(1)
+    try:
+        return WAVELENGTHS[f"{el}Ka2"] / WAVELENGTHS[f"{el}Ka1"]
+    except KeyError:
+        return None
+
+
+def _doublet_profile(x, n_peaks, ratio, params):
+    """Pseudo-Voigt peaks with a shared shape on a linear background.
+
+    ``params``: offset, slope, FWHM, Lorentz fraction, then position and height
+    of each peak. With ``ratio`` every peak also gets its Kα2 line at half the
+    intensity. Positions always refer to Kα1.
+    """
+    offset, slope, fwhm, eta = params[:4]
+    y = offset + slope * (x - x[0])
+    for pos, height in zip(params[4::2], params[5::2]):
+        lines = [(pos, height)]
+        if ratio:
+            sin2 = min(1.0, np.sin(np.radians(pos / 2.0)) * ratio)
+            lines.append((2.0 * np.degrees(np.arcsin(sin2)), height / 2.0))
+        for p, h in lines:
+            u = 2.0 * (x - p) / fwhm
+            y = y + h * (eta / (1.0 + u * u)
+                         + (1.0 - eta) * np.exp(-np.log(2.0) * u * u))
+    return y
+
+
+def _apex_width(x, y, i):
+    """Rough FWHM (°) of the peak whose highest point has index ``i``."""
+    lo, hi = max(0, i - 200), min(len(x), i + 201)
+    floor = float(np.percentile(y[lo:hi], 10))
+    half = floor + (y[i] - floor) / 2.0
+    left, right = i, i
+    while left > 0 and y[left] > half:
+        left -= 1
+    while right < len(x) - 1 and y[right] > half:
+        right += 1
+    step = (x[hi - 1] - x[lo]) / max(1, hi - 1 - lo)
+    return float(np.clip(x[right] - x[left], 3.0 * step, 2.0))
+
+
+def _fit_group(x, y, group, ratio):
+    """Fit neighbouring peaks together. Returns (positions, σ, χ², FWHM) or None."""
+    fwhm = float(np.median([g["width"] for g in group]))
+    pad = max(2.5 * fwhm, 0.15)
+    right = pad
+    if ratio:
+        # Include the Kα2 line of the last peak.
+        t = np.radians(group[-1]["pos"] / 2.0)
+        right += np.degrees(2.0 * np.tan(t) * (ratio - 1.0))
+    keep = (x >= group[0]["pos"] - pad) & (x <= group[-1]["pos"] + right)
+    xs, ys = x[keep], y[keep]
+    n_par = 4 + 2 * len(group)
+    if len(xs) < n_par + 3:
+        return None
+    floor, top = float(np.min(ys)), float(np.max(ys))
+    span = max(top - floor, 1e-12)
+    start = [floor, 0.0, fwhm, 0.5]
+    lower = [floor - span, -np.inf, fwhm / 5.0, 0.0]
+    upper = [top, np.inf, fwhm * 3.0, 1.0]
+    for g in group:
+        start += [g["pos"], max(g["height"] - floor, span * 1e-3)]
+        lower += [g["pos"] - fwhm, 0.0]
+        upper += [g["pos"] + fwhm, span * 3.0]
+    # Counting statistics: strong points are less certain in absolute terms.
+    noise = np.sqrt(np.clip(ys, max(top * 1e-3, 1e-12), None))
+    try:
+        best, cov = curve_fit(
+            lambda xv, *p: _doublet_profile(xv, len(group), ratio, p),
+            xs, ys, p0=start, sigma=noise, bounds=(lower, upper),
+            max_nfev=60 * n_par)
+    except (RuntimeError, ValueError, np.linalg.LinAlgError):
+        return None
+    resid = (ys - _doublet_profile(xs, len(group), ratio, best)) / noise
+    sigma = np.sqrt(np.clip(np.diag(cov), 0.0, None))[4::2]
+    return best[4::2], sigma, float(resid @ resid), best[2]
+
+
+def _refine_peak_positions(x, y, detected, ratio=None, kalpha2="auto"):
+    """Profile-fit the detected maxima to get positions between data points.
+
+    ``ratio`` is λ(Kα2)/λ(Kα1). ``kalpha2`` is "auto", True or False. In "auto"
+    mode the data decide: the pattern contains Kα2 if the doublet describes
+    clearly separable peaks better than single lines do. Maxima that are the
+    Kα2 line of another peak are dropped.
+
+    Returns (peaks, has_kalpha2); each peak has ``pos``, ``sigma``, ``fitted``.
+    """
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    order = np.argsort(x, kind="stable")
+    x, y = x[order], y[order]
+    good = np.isfinite(x) & np.isfinite(y)
+    x, y = x[good], y[good]
+    peaks = []
+    for pos in sorted(detected):
+        i = int(np.argmin(np.abs(x - pos)))
+        peaks.append({"pos": float(x[i]), "height": float(y[i]),
+                      "width": _apex_width(x, y, i)})
+    if not peaks:
+        return [], False
+
+    def alpha2_of(pos):
+        s = np.sin(np.radians(pos / 2.0)) * ratio
+        return 2.0 * np.degrees(np.arcsin(s)) if s < 1.0 else np.inf
+
+    def without_alpha2(items):
+        kept = []
+        for p in items:
+            is_line2 = any(
+                abs(alpha2_of(q["pos"]) - p["pos"]) < 0.35 * q["width"]
+                and 0.3 < p["height"] / max(q["height"], 1e-12) < 0.75
+                for q in kept)
+            if not is_line2:
+                kept.append(p)
+        return kept
+
+    def groups_of(items):
+        groups = []
+        for p in items:
+            gap = 2.5 * p["width"]
+            if groups and p["pos"] - groups[-1][-1]["pos"] < gap \
+                    and len(groups[-1]) < 6:
+                groups[-1].append(p)
+            else:
+                groups.append([p])
+        return groups
+
+    use = bool(ratio) and kalpha2 is True
+    if ratio and kalpha2 == "auto":
+        # Judge by the strong peaks where the splitting is largest relative
+        # to the width.
+        singles = [g for g in groups_of(without_alpha2(peaks)) if len(g) == 1]
+        singles.sort(key=lambda g: -(alpha2_of(g[0]["pos"]) - g[0]["pos"])
+                     / g[0]["width"] * np.sqrt(max(g[0]["height"], 0.0)))
+        chi1 = chi2 = 0.0
+        for g in singles[:6]:
+            # Same data range for both models.
+            wide = [dict(g[0])]
+            two = _fit_group(x, y, wide, ratio)
+            one = _fit_group(x, y, wide, None)
+            if one and two:
+                chi1 += one[2]
+                chi2 += two[2]
+        use = chi1 > 1.15 * chi2 > 0.0
+
+    out = []
+    for group in groups_of(without_alpha2(peaks) if use else peaks):
+        fit = _fit_group(x, y, group, ratio if use else None)
+        for k, p in enumerate(group):
+            ok = fit is not None and np.isfinite(fit[1][k]) \
+                and abs(fit[0][k] - p["pos"]) < 0.95 * p["width"] \
+                and fit[1][k] < 0.5 * p["width"]
+            out.append({"pos": round(float(fit[0][k] if ok else p["pos"]), 5),
+                        "sigma": float(fit[1][k]) if ok else np.nan,
+                        "width": float(fit[3]) if ok else p["width"],
+                        "fitted": bool(ok)})
+    return sorted(out, key=lambda p: p["pos"]), use
+
+
+@st.cache_data(show_spinner=False, max_entries=20)
+def _cached_peak_positions(x, y, detected, ratio, kalpha2):
+    return _refine_peak_positions(x, y, detected, ratio, kalpha2)
+
+
+def _structure_key(structure):
+    return (structure.lattice.matrix.tobytes(), structure.frac_coords.tobytes(),
+            "|".join(site.species_string for site in structure))
+
+
+# The page reruns on every click. Large cells take seconds here.
+@st.cache_data(show_spinner=False, max_entries=20,
+               hash_funcs={Structure: _structure_key})
+def _cached_reflections(structure, wavelength_A, tt_min, tt_max):
+    return _predict_reflections(structure, wavelength_A, tt_min, tt_max)
+
+
+# ------------------------------------------------------------- refinement
+FAST_SEARCH = "Fast global search (recommended)"
 ALGORITHMS = [
+    FAST_SEARCH,
     "Differential evolution (global)",
     "Dual annealing (global)",
     "Least squares (local)",
 ]
+# Width (°) beyond which a peak counts as unexplained in the global search.
+_CAPTURE = 0.25
+
+
+def _q_values(cells, hkls):
+    """1/d² of every reflection for an array of cells, shape (cells, hkls)."""
+    cells = np.atleast_2d(np.asarray(cells, dtype=float))
+    a, b, c = cells[:, 0], cells[:, 1], cells[:, 2]
+    ca, cb, cg = np.cos(np.radians(cells[:, 3:6])).T
+    sa2, sb2, sg2 = 1 - ca ** 2, 1 - cb ** 2, 1 - cg ** 2
+    v2 = 1 - ca ** 2 - cb ** 2 - cg ** 2 + 2 * ca * cb * cg
+    v2 = np.where(v2 > 1e-9, v2, np.nan)
+    h, k, l = np.asarray(hkls, dtype=float).T
+    metric = np.stack([sa2 / a ** 2, sb2 / b ** 2, sg2 / c ** 2,
+                       2 * (cb * cg - ca) / (b * c),
+                       2 * (ca * cg - cb) / (a * c),
+                       2 * (ca * cb - cg) / (a * b)], axis=1) / v2[:, None]
+    return metric @ np.stack([h * h, k * k, l * l, k * l, h * l, h * k])
+
+
+def _split_families(reflections, base_cell):
+    """All (hkl) that coincide only because of the symmetry of the cell.
+
+    When the symmetry is ignored, (100), (010) and (001) of a cubic cell are
+    separate reflections. Friedel pairs stay merged.
+    """
+    top = max((max(abs(v) for v in f) for r in reflections
+               for f in r["families"]), default=0)
+    axis = np.arange(-top, top + 1)
+    grid = np.array(np.meshgrid(axis, axis, axis)).reshape(3, -1).T
+    first = np.where(grid[:, 0] != 0, grid[:, 0],
+                     np.where(grid[:, 1] != 0, grid[:, 1], grid[:, 2]))
+    grid = grid[first > 0]
+    base = [base_cell[p] for p in ALL_PARAMS]
+    q = _q_values(base, grid)[0]
+    out = []
+    for r in reflections:
+        target = 1.0 / r["d"] ** 2
+        members = grid[np.abs(q - target) < 1e-5 * target]
+        for hkl in members:
+            out.append({**r, "hkl": tuple(int(v) for v in hkl),
+                        "intensity": r["intensity"] / len(members)})
+    return out
 
 
 def _refine(matched, base_cell, system, wavelength_A,
             refine_params, fit_zero, fit_disp, radius_mm,
-            max_change_pct=5.0, algorithm="Differential evolution (global)",
-            all_hkls=None, progress_cb=None):
+            max_change_pct=5.0, algorithm=FAST_SEARCH,
+            all_hkls=None, progress_cb=None, reflections=None,
+            tt_range=None, reject_outliers=True, reach=0.5, width=0.1):
     """Refine the selected lattice parameters against the peak positions.
 
     ``matched`` is a list of dicts with keys ``obs`` (observed 2θ) and ``hkl``.
-    ``max_change_pct`` constrains every refined parameter to stay within
-    ±``max_change_pct`` % of its initial value, which keeps the fit physically
-    reasonable and prevents the solver from running away on poorly indexed peaks.
+    Every refined lattice parameter stays within ±``max_change_pct`` % of its
+    initial value.
 
-    ``algorithm`` selects the optimiser. The global methods (differential
-    evolution, dual annealing/simulated annealing) explore the whole bounded
-    space and are far less likely to get stuck in a local minimum when the peaks
-    are far apart; they are then polished with a local least-squares step so that
-    1σ errors can still be estimated. ``"Least squares (local)"`` runs the local
-    solver alone from the initial cell.
+    The global methods look for the cell whose reflections explain the observed
+    peaks. Each peak is compared with the nearest reflection, and each strong
+    reflection with the nearest peak, so that a cell with many weak or absent
+    reflections gains nothing. Distances are capped, so impurity peaks do not
+    pull the result. The best candidates are then indexed one-to-one and
+    refined by least squares. ``"Least squares (local)"`` only starts from the
+    initial cell, with peaks up to ``reach`` degrees from a reflection.
 
-    Returns a dictionary with refined values, 1σ errors and per-peak residuals.
+    Reflections closer together than about the peak ``width`` (FWHM, °) give
+    one observed maximum. It is compared with their intensity-weighted mean.
+
+    With ``reject_outliers`` peaks far outside the scatter of the others are
+    left out of the final fit. Returns refined values, 1σ errors, and
+    ``used``, the indices into ``matched`` that ``residuals`` refer to.
     """
-    hkls = [m["hkl"] for m in matched]
     obs = np.array([m["obs"] for m in matched], dtype=float)
     frac = max(1e-4, max_change_pct / 100.0)
+    local = algorithm.startswith("Least squares")
 
-    # Build the variable vector: the refined lattice parameters first, then the
-    # optional zero-shift and displacement corrections.
-    var_names = list(refine_params)
-    x0 = [base_cell[p] for p in var_names]
-    lower = []
-    upper = []
-    for p in var_names:
-        v = base_cell[p]
-        lo = v * (1.0 - frac)
-        hi = v * (1.0 + frac)
-        if hi <= lo:
-            hi = lo + 1e-6
-        lower.append(lo)
-        upper.append(hi)
-    if fit_zero:
-        var_names.append("_zero")
-        x0.append(0.0)
-        lower.append(-2.0)
-        upper.append(2.0)
-    if fit_disp:
-        var_names.append("_disp")
-        x0.append(0.0)
-        lower.append(-2.0)
-        upper.append(2.0)
+    names = list(refine_params)
+    n_cell = len(names)
+    base = np.array([base_cell[p] for p in names], dtype=float)
+    lower, upper = base * (1.0 - frac), base * (1.0 + frac)
+    for name, on in (("_zero", fit_zero), ("_disp", fit_disp)):
+        if on:
+            names.append(name)
+            lower, upper = np.append(lower, -2.0), np.append(upper, 2.0)
+    n_var = len(names)
+    x0 = np.append(base, np.zeros(n_var - n_cell))
+    zero_idx = names.index("_zero") if fit_zero else None
+    disp_idx = names.index("_disp") if fit_disp else None
 
-    zero_idx = var_names.index("_zero") if "_zero" in var_names else None
-    disp_idx = var_names.index("_disp") if "_disp" in var_names else None
+    def cells_of(xs):
+        # Columns of the full cell, with the ties of the crystal system.
+        values = {p: xs[:, i] for i, p in enumerate(names[:n_cell])}
+        full = _assemble_cell(system, values, base_cell)
+        return np.stack([np.broadcast_to(v, len(xs)) for v in full], axis=1)
 
-    def _two_theta_for_hkls(x, hkl_list):
-        independent = {}
-        for name, val in zip(var_names, x):
-            if name in ALL_PARAMS:
-                independent[name] = val
-        a, b, c, al, be, ga = _assemble_cell(system, independent, base_cell)
-        latt = Lattice.from_parameters(a, b, c, al, be, ga)
-        d_calc = np.array([latt.d_hkl(h) for h in hkl_list], dtype=float)
-        tt = _two_theta_from_d(d_calc, wavelength_A)
+    def two_theta(xs, hkls):
+        """2θ (°), shape (cells, hkls). NaN where a reflection is out of reach."""
+        xs = np.atleast_2d(xs)
+        q = _q_values(cells_of(xs), hkls)
+        with np.errstate(invalid="ignore"):
+            s = wavelength_A / 2.0 * np.sqrt(q)
+            tt = np.degrees(2.0 * np.arcsin(np.where(s < 1.0, s, np.nan)))
         if zero_idx is not None:
-            tt = tt + x[zero_idx]
+            tt = tt + xs[:, zero_idx, None]
         if disp_idx is not None:
-            tt = tt + _displacement_2theta(tt, x[disp_idx], radius_mm)
+            tt = tt + _displacement_2theta(tt, xs[:, disp_idx, None], radius_mm)
         return tt
 
-    # Candidate reflections used for *dynamic re-indexing* during the global
-    # search: each observed peak is matched to the nearest predicted reflection
-    # of the candidate cell, so the fit can recover even when the peaks have
-    # shifted far from their initial positions.
-    cand_hkls = list(all_hkls) if all_hkls else list(hkls)
-
-    def _resid(x):
-        return _two_theta_for_hkls(x, hkls) - obs
-
-    def _obj_fixed(x):
-        r = _resid(x)
-        return float(np.dot(r, r))
-
-    def _obj_reindex(x):
-        pred = _two_theta_for_hkls(x, cand_hkls)
-        diffs = np.abs(pred[None, :] - obs[:, None])
-        return float(np.sum(np.min(diffs, axis=1) ** 2))
-
-    lower_a = np.asarray(lower, dtype=float)
-    upper_a = np.asarray(upper, dtype=float)
-    n_data = len(obs)
-    _t0 = time.time()
-
-    # Global search (if requested) to escape local minima, then re-index every
-    # observed peak to the nearest reflection of the global cell, then a local
-    # least-squares polish for the final fit and its Jacobian. The optimisers
-    # call ``progress_cb`` between iterations so the UI can report progress.
-    DE_MAXITER, DA_MAXITER = 2000, 2000
-    if algorithm.startswith("Differential evolution"):
-        _state = {"it": 0}
-
-        def _cb_de(xk, convergence=0.0, *args, **kwargs):
-            _state["it"] += 1
-            if progress_cb is not None:
-                frac = min(max(float(convergence), 0.0), 1.0)
-                rms = (max(_obj_reindex(xk), 0.0) / max(1, n_data)) ** 0.5
-                progress_cb(iteration=_state["it"], frac=frac, rms=rms,
-                            elapsed=time.time() - _t0)
-
-        gres = differential_evolution(
-            _obj_reindex, list(zip(lower, upper)), tol=1e-12, seed=0,
-            polish=False, maxiter=DE_MAXITER, mutation=(0.5, 1.0),
-            recombination=0.7, callback=_cb_de)
-        x_start = np.clip(gres.x, lower_a, upper_a)
-    elif algorithm.startswith("Dual annealing"):
-        _state = {"it": 0, "best": np.inf}
-
-        def _cb_da(x, f=np.inf, context=0, *args, **kwargs):
-            _state["it"] += 1
-            _state["best"] = min(_state["best"], float(f))
-            if progress_cb is not None:
-                rms = (max(_state["best"], 0.0) / max(1, n_data)) ** 0.5
-                progress_cb(iteration=_state["it"], frac=None, rms=rms,
-                            elapsed=time.time() - _t0)
-
-        gres = dual_annealing(
-            _obj_reindex, list(zip(lower, upper)), x0=x0, seed=0,
-            maxiter=DA_MAXITER, callback=_cb_da)
-        x_start = np.clip(gres.x, lower_a, upper_a)
+    if reflections:
+        cand = np.array([r["hkl"] for r in reflections])
+        weight = np.array([r["intensity"] for r in reflections], dtype=float)
     else:
-        x_start = np.clip(np.asarray(x0, dtype=float), lower_a, upper_a)
+        cand = np.array(all_hkls if all_hkls else [m["hkl"] for m in matched])
+        weight = np.zeros(len(cand))
+    lo_tt, hi_tt = tt_range or (obs.min() - 1.0, obs.max() + 1.0)
+    strong = np.argsort(-weight)[:max(8, len(obs))]
+    strong = strong[weight[strong] > 0]
+    share = np.sqrt(weight[strong])
+    share = share / share.sum() if len(strong) else share
+    everything = (cand, obs, strong, share, hi_tt)
 
-    # Re-assign the (hkl) of every observed peak from the global solution.
-    if not algorithm.startswith("Least squares"):
-        pred = _two_theta_for_hkls(x_start, cand_hkls)
-        hkls = [cand_hkls[int(np.argmin(np.abs(pred - o)))] for o in obs]
+    # The search itself uses the first peaks only. They shift least with the
+    # cell, which makes the right solution easier to hit, and cost less.
+    n_first = 20
+    first_obs = np.sort(obs)[:n_first]
+    first_hi = hi_tt if len(obs) <= n_first else float(first_obs[-1]) + 0.5
+    limit = np.sin(np.radians(min(first_hi, 179.0) / 2.0)) * (1.0 + 1.5 * frac)
+    s_base = wavelength_A / 2.0 * np.sqrt(
+        _q_values([base_cell[p] for p in ALL_PARAMS], cand)[0])
+    seen = (s_base < limit) & ((weight >= 0.2) | (weight.max() <= 0))
+    first_cand = cand[seen]
+    first_strong = np.argsort(-weight[seen])[:max(8, len(first_obs))]
+    first_strong = first_strong[weight[seen][first_strong] > 0]
+    first_share = np.sqrt(weight[seen][first_strong])
+    first_share = first_share / first_share.sum() if len(first_strong) else first_share
 
-    res = least_squares(
-        _resid, x_start, bounds=(lower, upper), method="trf",
-        xtol=1e-12, ftol=1e-12,
-    )
+    def score(xs, capture=_CAPTURE, first=False):
+        """0 (everything explained) to 1.5, one value per candidate cell."""
+        xs = np.atleast_2d(xs)
+        out = np.empty(len(xs))
+        cand, obs, strong, share, hi_tt = (
+            (first_cand, first_obs, first_strong, first_share, first_hi)
+            if first else everything)
+        size = max(1, int(1e6 / (len(cand) * len(obs))))
+        for i in range(0, len(xs), size):
+            tt = np.nan_to_num(two_theta(xs[i:i + size], cand), nan=1e3)
+            tt = tt.astype(np.float32)
+            gap = np.abs(tt[:, :, None] - obs.astype(np.float32))
+            miss = np.minimum(gap.min(axis=1) / capture, 1.0) ** 2
+            total = miss.mean(axis=1)
+            if len(strong):
+                lost = np.minimum(gap[:, strong].min(axis=2) / capture, 1.0) ** 2
+                # A strong reflection outside the measured range is not evidence
+                # against the cell, but not a success either.
+                away = (tt[:, strong] < lo_tt) | (tt[:, strong] > hi_tt)
+                total = total + 0.5 * (np.where(away, 0.5, lost) @ share)
+            out[i:i + size] = total
+        return out
+
+    def assign(x, reach):
+        """One-to-one (peak, reflection) pairs closer than ``reach`` degrees."""
+        tt = np.nan_to_num(two_theta(x, cand)[0], nan=1e3)
+        gap = np.abs(tt[:, None] - obs)
+        # Between overlapping reflections prefer the stronger one.
+        cost = np.where(gap < reach, (gap / reach) ** 2
+                        - 0.02 * np.log1p(weight)[:, None], 10.0)
+        r, o = linear_sum_assignment(cost)
+        ok = gap[r, o] < reach
+        order = np.argsort(o[ok])
+        return o[ok][order], r[ok][order]
+
+    def blend(x, o, r):
+        """Reflections and weights whose mean gives each of the peaks ``o``."""
+        tt = np.nan_to_num(two_theta(x, cand)[0], nan=1e3)
+        mix = np.zeros((len(o), len(cand)))
+        mix[np.arange(len(o)), r] = np.maximum(weight[r], 1e-6)
+        free = np.setdiff1d(np.flatnonzero(weight > 0), r)
+        if len(o) and len(free):
+            gap = np.abs(tt[free][:, None] - tt[r])
+            near = np.argmin(gap, axis=1)
+            ok = gap[np.arange(len(free)), near] < 0.7 * width
+            mix[near[ok], free[ok]] = weight[free[ok]]
+        cols = np.flatnonzero(mix.any(axis=0))
+        mix = mix[:, cols]
+        return cand[cols], mix / mix.sum(axis=1, keepdims=True)
+
+    def predict(x, model):
+        hkls, mix = model
+        return mix @ np.nan_to_num(two_theta(x, hkls)[0], nan=180.0)
+
+    def fit(x, o, model, loss="linear"):
+        return least_squares(
+            lambda v: predict(v, model) - obs[o],
+            np.clip(x, lower, upper), bounds=(lower, upper), loss=loss,
+            f_scale=0.02, x_scale=np.maximum(np.abs(x0), 0.1) * 1e-2,
+            xtol=1e-12, ftol=1e-12, gtol=1e-12)
+
+    def polish(x, start=2.0 * _CAPTURE):
+        """Alternate indexing and fitting with a shrinking reach."""
+        for distance in (start, start / 2.0, min(start, _CAPTURE) / 2.0):
+            o, r = assign(x, distance)
+            if len(o) < n_var:
+                break
+            x = fit(x, o, blend(x, o, r), "soft_l1").x
+        return x
+
+    started = time.time()
+    most = [0]
+
+    def report(iteration, done, value):
+        most[0] = value = max(most[0], value)
+        if progress_cb is not None:
+            progress_cb(iteration=iteration, frac=done, explained=value,
+                        elapsed=time.time() - started)
+
+    def explained(x):
+        gap = np.abs(np.nan_to_num(two_theta(x, cand)[0], nan=1e3)[:, None] - obs)
+        return int(np.sum(gap.min(axis=0) < _CAPTURE))
+
+    if local:
+        x = polish(x0, reach)
+    else:
+        starts = [x0]
+        if algorithm.startswith("Differential evolution"):
+            state = {"it": 0}
+
+            def on_step(xk, convergence=0.0):
+                state["it"] += 1
+                report(state["it"], min(max(float(convergence), 0.0), 1.0),
+                       explained(xk))
+
+            starts.append(differential_evolution(
+                lambda v: score(v.T, first=True), list(zip(lower, upper)), seed=0,
+                popsize=40, maxiter=300, tol=1e-4, atol=1e-6, polish=False,
+                mutation=(0.5, 1.0), recombination=0.7, vectorized=True,
+                updating="deferred", init="sobol", callback=on_step).x)
+        elif algorithm.startswith("Dual annealing"):
+            state = {"it": 0}
+
+            def on_min(xk, f, context):
+                state["it"] += 1
+                report(state["it"], None, explained(xk))
+
+            starts.append(dual_annealing(
+                lambda v: float(score(v, first=True)[0]), list(zip(lower, upper)), x0=x0,
+                seed=0, maxiter=1000, callback=on_min).x)
+        elif n_cell:
+            # An even cover of the allowed cells. Few parameters need few
+            # samples. The corrections are small and join in the polish.
+            power = {1: 11, 2: 14, 3: 16}.get(n_cell, 17)
+            points = qmc.Sobol(n_cell, seed=0).random_base2(power)
+            grid = np.zeros((len(points), n_var))
+            grid[:, :n_cell] = lower[:n_cell] + points * (
+                upper[:n_cell] - lower[:n_cell])
+            # Also look densely around the initial cell.
+            near = grid[:len(grid) // 8].copy()
+            near[:, :n_cell] = base + (near[:, :n_cell] - base) * 0.15
+            grid = np.vstack([near, grid])
+            values = np.empty(len(grid))
+            parts = np.array_split(np.arange(len(grid)), 20)
+            for n, part in enumerate(parts, 1):
+                values[part] = score(grid[part], 2.0 * _CAPTURE, True)
+                best = grid[np.argmin(values[:part[-1] + 1])]
+                report(n, 0.8 * n / len(parts), explained(best))
+            taken = []
+            for i in np.argsort(values):
+                step = np.abs(grid[i, :n_cell] - base) / (upper - lower)[:n_cell]
+                if all(np.max(np.abs(step - t)) > 0.004 for t in taken):
+                    taken.append(step)
+                    starts.append(grid[i])
+                if len(taken) == 25:
+                    break
+        ends = []
+        for n, start in enumerate(starts, 1):
+            ends.append(polish(start))
+            if algorithm == FAST_SEARCH:
+                report(20 + n, 0.8 + 0.2 * n / len(starts), explained(ends[-1]))
+        x = ends[int(np.argmin(score(np.array(ends), _CAPTURE / 3.0)))]
+
+    # Final indexing, outlier test and least squares.
+    used, r = assign(x, min(reach, _CAPTURE) if local else _CAPTURE)
+    if len(used) < max(1, n_var):
+        raise ValueError(
+            "No cell within the allowed change explains enough peaks. Check "
+            "the wavelength and the peak list, or allow a larger change.")
+    if reject_outliers:
+        for _ in range(5):
+            if len(used) < n_var + 3:
+                break
+            x = fit(x, used, blend(x, used, r), "soft_l1").x
+            miss = np.abs(predict(x, blend(x, used, r)) - obs[used])
+            keep = miss <= max(0.03, 5.0 * 1.4826 * float(np.median(miss)))
+            if keep.all() or keep.sum() < n_var + 2:
+                break
+            used, r = used[keep], r[keep]
+    model = blend(x, used, r)
+    res = fit(x, used, model)
+    hkls = cand[r]
 
     residuals = res.fun
-    n_data = len(obs)
-    n_var = len(var_names)
-    dof = max(1, n_data - n_var)
-    mse = 2.0 * res.cost / dof  # res.cost = 0.5 * sum(resid**2)
-
-    # Parameter standard errors from the Gauss-Newton covariance estimate.
+    n_data = len(used)
+    dof = n_data - n_var
+    # Standard errors from the Gauss-Newton covariance. Without spare peaks
+    # the scatter, and so the error, is unknown.
     perr = np.full(n_var, np.nan)
-    try:
-        J = res.jac
-        cov = np.linalg.inv(J.T @ J) * mse
-        perr = np.sqrt(np.clip(np.diag(cov), 0.0, None))
-    except np.linalg.LinAlgError:
-        pass
+    correlated = None
+    if dof > 0:
+        scale = np.linalg.norm(res.jac, axis=0)
+        J = res.jac / np.where(scale > 0, scale, 1.0)
+        if np.all(scale > 0) and np.linalg.cond(J) < 1e3:
+            unit = np.linalg.inv(J.T @ J)
+            perr = np.sqrt(np.diag(unit) * 2.0 * res.cost / dof) / scale
+            sd = np.sqrt(np.diag(unit))
+            corr = np.abs(unit / np.outer(sd, sd) - np.eye(n_var))
+            i, j = np.unravel_index(np.argmax(corr), corr.shape)
+            if corr[i, j] > 0.98:
+                correlated = (names[min(i, j)], names[max(i, j)],
+                              float(corr[i, j]))
 
-    final_independent = {}
-    errors = {}
-    for name, val, err in zip(var_names, res.x, perr):
-        if name in ALL_PARAMS:
-            final_independent[name] = val
-            errors[name] = err
-    a, b, c, al, be, ga = _assemble_cell(system, final_independent, base_cell)
-    latt = Lattice.from_parameters(a, b, c, al, be, ga)
-
-    calc_tt = _two_theta_for_hkls(res.x, hkls)
-
+    a, b, c, al, be, ga = (float(v) for v in cells_of(res.x[None])[0])
+    margin = 1e-4 * (upper - lower)
+    at_limit = [p for p, v, lo, hi, m in
+                zip(names, res.x, lower, upper, margin) if v - lo < m or hi - v < m]
     return {
         "cell": {"a": a, "b": b, "c": c, "alpha": al, "beta": be, "gamma": ga},
-        "errors": errors,
-        "volume": latt.volume,
-        "calc_two_theta": calc_tt,
-        "hkls_used": hkls,
+        "errors": {p: float(e) for p, e in zip(names, perr)},
+        "volume": Lattice.from_parameters(a, b, c, al, be, ga).volume,
+        "calc_two_theta": predict(res.x, model),
+        "n_blended": int(np.sum((model[1] > 0.02).sum(axis=1) > 1)),
+        "hkls_used": [tuple(int(v) for v in h) for h in hkls],
+        "used": [int(i) for i in used],
         "residuals": residuals,
         "rms": float(np.sqrt(np.mean(residuals ** 2))),
         "max_abs": float(np.max(np.abs(residuals))),
-        "zero": res.x[var_names.index("_zero")] if "_zero" in var_names else None,
-        "disp": res.x[var_names.index("_disp")] if "_disp" in var_names else None,
+        "zero": float(res.x[zero_idx]) if fit_zero else None,
+        "disp": float(res.x[disp_idx]) if fit_disp else None,
         "n_peaks": n_data,
-        "success": res.success,
+        "dof": dof,
+        "correlated": correlated,
+        "at_limit": at_limit,
+        "success": bool(res.success),
+        "seconds": time.time() - started,
     }
 
 
@@ -560,7 +916,7 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
                    if is_local else ", or run the app locally.")
             )
             return
-        reflections = _predict_reflections(struct, wavelength_A, tt_min, tt_max)
+        reflections = _cached_reflections(struct, wavelength_A, tt_min, tt_max)
 
         # The initial chart is rendered here — directly below the wavelength
         # field and above the peak-detection controls.
@@ -570,6 +926,7 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
         # the layout stays compact in height.
         col_mode, col_field = st.columns([1.1, 1])
         detected = []
+        peak_width = 0.1
         with col_mode:
             peak_mode = st.radio(
                 "How to obtain the peak positions",
@@ -597,14 +954,48 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
                     y_norm, prominence=min_prom, height=min_height,
                     distance=dist_pts)
                 detected = [round(float(x_win[i]), 4) for i in peaks]
-                if txt_key not in st.session_state:
-                    st.session_state[txt_key] = "\n".join(
-                        f"{p:.4f}" for p in detected)
+                if st.checkbox(
+                        "Fit peak profiles (positions between data points)",
+                        value=True, key="latfit_profile",
+                        help="Fits a pseudo-Voigt profile to each detected "
+                             "maximum. More precise than the highest data "
+                             "point."):
+                    ratio = _alpha2_ratio(preset)
+                    kalpha2 = st.radio(
+                        "Kα2 in the pattern", ["Auto", "Yes", "No"],
+                        horizontal=True, key="latfit_kalpha2",
+                        help="Laboratory data usually contain Kα2 unless a "
+                             "monochromator or software removed it. With Kα2 "
+                             "each peak is fitted as a doublet, and the list "
+                             "holds the Kα1 position. Auto compares both "
+                             "descriptions. Choose No for a synchrotron or "
+                             "other single wavelength.")
+                    with st.spinner("Fitting peak profiles…"):
+                        fitted, has_kalpha2 = _cached_peak_positions(
+                            x_win, y_win, detected, ratio,
+                            {"Auto": "auto", "Yes": True, "No": False}[kalpha2])
+                    detected = [p["pos"] for p in fitted]
+                    if fitted:
+                        peak_width = float(np.median(
+                            [p["width"] for p in fitted]))
+                    n_fit = sum(p["fitted"] for p in fitted)
+                    st.caption(
+                        f"{n_fit} of {len(fitted)} profiles fitted · "
+                        f"{'Kα1 + Kα2 doublets' if has_kalpha2 else 'single lines'}"
+                        f" · median width {peak_width:.3f}°")
+                # Follow the settings until the list is edited by hand.
+                auto_key = f"{txt_key}::auto"
+                auto_text = "\n".join(f"{p:.4f}" for p in detected)
+                if (txt_key not in st.session_state
+                        or st.session_state[txt_key]
+                        == st.session_state.get(auto_key)):
+                    st.session_state[txt_key] = auto_text
+                    st.session_state[auto_key] = auto_text
                 if st.button(
                         f"🔄 Detect peaks ({len(detected)} found) — reset list",
                         key="latfit_detect", width="stretch"):
-                    st.session_state[txt_key] = "\n".join(
-                        f"{p:.4f}" for p in detected)
+                    st.session_state[txt_key] = auto_text
+                    st.session_state[auto_key] = auto_text
                     st.rerun()
             elif peak_mode == "Upload a 2θ column file":
                 up = st.file_uploader(
@@ -694,11 +1085,12 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
 
         algorithm = st.selectbox(
             "Optimization algorithm", ALGORITHMS, index=0, key="latfit_algo",
-            help="Global methods (differential evolution, dual annealing / "
-                 "simulated annealing) search the whole bounded space and are "
-                 "much more likely to reach the global minimum when peaks are "
-                 "far apart; they are then polished with a local least-squares "
-                 "step. 'Least squares (local)' uses only the local solver.")
+            help="All global methods look for the cell that explains the most "
+                 "peaks and strong reflections, then finish with least "
+                 "squares. The fast search covers the allowed range evenly. "
+                 "Differential evolution and dual annealing sample it "
+                 "randomly. 'Least squares (local)' only improves the initial "
+                 "cell and needs a good starting value.")
 
         max_change_pct = st.slider(
             "Max. allowed change per parameter (± %)", 0.1, 50.0, 10.0, 0.1,
@@ -723,10 +1115,15 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
         tol_deg = st.slider(
             "Peak ↔ reflection matching tolerance (°)", 0.05, 2.0, 0.5, 0.05,
             key="latfit_tol",
-            help="Used only by 'Least squares (local)': observed peaks farther "
-                 "than this from an allowed reflection of the initial cell are "
-                 "excluded. The global methods re-index every peak themselves "
-                 "and ignore this tolerance.")
+            help="Used only by 'Least squares (local)': peaks farther than "
+                 "this from a reflection of the initial cell are left out.",
+            disabled=not algorithm.startswith("Least squares"))
+        reject_outliers = st.checkbox(
+            "Leave out peaks that do not fit (impurities, wrong indexing)",
+            value=True, key="latfit_outliers",
+            help="Drops a peak from the final fit when its deviation exceeds "
+                 "0.03° and about five times the scatter of the other peaks. "
+                 "Dropped peaks are listed with the result.")
 
     # The fit button and the running/finished status are rendered into the
     # containers defined ABOVE the tabs, now that every setting is known.
@@ -761,17 +1158,7 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
                     "Please reduce the number of peaks, or run the app locally "
                     "for an unlimited number.")
             else:
-                indexed = _index_peaks(obs_peaks, reflections, tol_deg)
-                is_global = not algorithm.startswith("Least squares")
-                if is_global:
-                    # The global search re-indexes every peak against the
-                    # candidate cell, so do not drop peaks by the initial-cell
-                    # tolerance — all observed peaks take part in the fit.
-                    matched = list(indexed)
-                    unmatched = []
-                else:
-                    matched = [r for r in indexed if r["matched"]]
-                    unmatched = [r for r in indexed if not r["matched"]]
+                matched = _index_peaks(obs_peaks, reflections, tol_deg)
                 n_var = len(refine_params) + int(fit_zero) + int(fit_disp)
                 if len(matched) < n_var:
                     st.error(
@@ -794,34 +1181,51 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
                             _what.append("sample displacement")
                         st.write(f"Refining {', '.join(_what)} — "
                                  f"{algorithm}…")
-                        # Live progress: a bar (convergence) for differential
-                        # evolution, and a text line for both global methods.
-                        _prog_bar = (st.progress(0.0)
-                                     if algorithm.startswith("Differential")
-                                     else None)
+                        _prog_bar = st.progress(0.0)
                         _prog_txt = st.empty()
 
-                        def _progress(iteration, frac, rms, elapsed):
-                            if frac is not None and _prog_bar is not None:
+                        def _progress(iteration, frac, explained, elapsed):
+                            if frac is not None:
                                 _prog_bar.progress(min(max(frac, 0.0), 1.0))
                             _prog_txt.write(
-                                f"Iteration {iteration} · best RMS Δ2θ ≈ "
-                                f"{rms:.4f}°")
+                                f"Step {iteration} · best cell explains "
+                                f"{explained} of {len(matched)} peaks")
 
-                        result = _refine(
-                            matched, base_cell, fit_system, wavelength_A,
-                            refine_params, fit_zero, fit_disp, radius_mm,
-                            max_change_pct, algorithm,
-                            all_hkls=[r["hkl"] for r in reflections],
-                            progress_cb=_progress)
-                        # Re-assign each peak's (hkl) / intensity from the fit
-                        # (the global search may have re-indexed them).
+                        # A changed cell can bring reflections in from outside
+                        # the measured window.
+                        reach_pct = min(max_change_pct, 10.0) / 100.0
+                        wide = (max(0.01, tt_min * (1 - 1.2 * reach_pct)),
+                                min(179.0, tt_max * (1 + 1.5 * reach_pct)))
+                        if _recip_points_exceeded(struct, wavelength_A, *wide,
+                                                  is_local):
+                            wide = (tt_min, tt_max)
+                        candidates = _cached_reflections(
+                            struct, wavelength_A, *wide)
+                        if ignore_sym:
+                            candidates = _split_families(candidates, base_cell)
+                        try:
+                            result = _refine(
+                                matched, base_cell, fit_system, wavelength_A,
+                                refine_params, fit_zero, fit_disp, radius_mm,
+                                max_change_pct, algorithm,
+                                progress_cb=_progress, reflections=candidates,
+                                tt_range=(tt_min, tt_max),
+                                reject_outliers=reject_outliers, reach=tol_deg,
+                                width=peak_width)
+                        except ValueError as exc:
+                            status.update(label="❌ The fit did not succeed",
+                                          state="error", expanded=True)
+                            st.error(str(exc))
+                            return
+                        _prog_bar.progress(1.0)
+                        unmatched = [m for i, m in enumerate(matched)
+                                     if i not in set(result["used"])]
+                        matched = [matched[i] for i in result["used"]]
                         _int_by_hkl = {r["hkl"]: r["intensity"]
-                                       for r in reflections}
+                                       for r in candidates}
                         for _m, _h in zip(matched, result["hkls_used"]):
                             _m["hkl"] = _h
-                            _m["intensity"] = _int_by_hkl.get(
-                                _h, _m.get("intensity", 0.0))
+                            _m["intensity"] = _int_by_hkl.get(_h, 0.0)
                         # Initial (unrefined) calc 2θ for the matched peaks, and
                         # the RMS Δ2θ of that initial cell for a before/after
                         # comparison against the refined RMS.
@@ -853,7 +1257,7 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
                                                   tt_min, tt_max, is_local):
                             refined_reflections = []
                         else:
-                            refined_reflections = _predict_reflections(
+                            refined_reflections = _cached_reflections(
                                 refined_struct, wavelength_A, tt_min, tt_max)
                         st.session_state["latfit_result"] = {
                             "sig": sig, "result": result, "matched": matched,
@@ -872,7 +1276,8 @@ def run_lattice_fitting_section(uploaded_files, user_pattern_file,
                         }
                         st.write(
                             f"Done — RMS Δ2θ: {init_rms:.4f}° (initial) → "
-                            f"{result['rms']:.4f}° (refined).")
+                            f"{result['rms']:.4f}° (refined), "
+                            f"{result['seconds']:.1f} s.")
                         status.update(
                             label="✅ Refinement finished — see the "
                                   "“After fitting” tab.",
@@ -973,6 +1378,15 @@ def _param_status(p, system, refine_params, ignore_sym):
     return ties.get(system, {}).get(p, "constrained by symmetry")
 
 
+_CORRECTIONS = {"_zero": "zero-shift", "_disp": "sample displacement"}
+
+
+def _with_error(value, error, digits=4):
+    if error is None or np.isnan(error):
+        return f"{value:.{digits}f}"
+    return f"{value:.{digits}f} ± {error:.{digits}f}"
+
+
 def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
     result = stored["result"]
     matched = stored["matched"]
@@ -989,6 +1403,32 @@ def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
         st.warning("The least-squares solver did not fully converge — "
                    "inspect the residuals below.")
 
+    if result["at_limit"]:
+        st.warning(
+            f"{', '.join(PARAM_LABELS.get(p, _CORRECTIONS.get(p, p)) for p in result['at_limit'])}"
+            " stopped at the limit of the allowed change. The cell is probably "
+            "wrong. Allow a larger change or check the peaks and wavelength.")
+    if len(unmatched) > 0.25 * (len(matched) + len(unmatched)):
+        st.error(
+            f"Only {len(matched)} of {len(matched) + len(unmatched)} peaks agree "
+            "with the refined cell, so this result is probably wrong. Check the "
+            "**wavelength** first, then the structure and the peak list.")
+    if result["dof"] <= 0:
+        st.warning("There are as many parameters as peaks, so the fit always "
+                   "agrees and no errors can be given. Add peaks or refine "
+                   "fewer parameters.")
+    elif result["correlated"]:
+        one, two, value = result["correlated"]
+        st.warning(
+            f"{PARAM_LABELS.get(one, _CORRECTIONS.get(one, one))} and "
+            f"{PARAM_LABELS.get(two, _CORRECTIONS.get(two, two))} are strongly "
+            f"correlated ({value:.3f}). These peaks hardly tell them apart. "
+            "Use a wider 2θ range or fix one of them.")
+    elif refine_params and np.isnan(result["errors"][refine_params[0]]):
+        st.warning("The peaks do not determine all refined parameters "
+                   "independently. Refine fewer parameters or keep the "
+                   "symmetry constraints.")
+
     # Fit overlay chart shown first: experimental curve, the observed peaks, and
     # the FULL theoretical pattern of both the initial and the refined cell, so
     # every peak is shown before (initial) and after (refined).
@@ -1000,18 +1440,17 @@ def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
     # that correction into the plotted refined peaks so they line up with the
     # observed peaks (as they do in the residuals table). Unchecking shows the
     # uncorrected Bragg positions of the refined cell.
-    disp = result.get("disp")
+    disp, zero = result.get("disp"), result.get("zero")
     radius_mm = stored.get("radius_mm")
-    apply_disp = False
-    if disp is not None and refl_refined:
-        apply_disp = st.checkbox(
-            "Apply the fitted sample-displacement correction to the refined "
-            "peak positions",
+    apply_corr = False
+    if (disp is not None or zero is not None) and refl_refined:
+        apply_corr = st.checkbox(
+            "Apply the fitted instrumental corrections to the refined peak "
+            "positions",
             value=True, key="latfit_apply_disp_plot",
-            help=(f"Shift the refined-cell peaks by the fitted sample "
-                  f"displacement ({disp:.4f} mm, R={radius_mm:.0f} mm) so they "
-                  "align with the observed peaks. Uncheck to plot the "
-                  "uncorrected Bragg positions of the refined cell."))
+            help="Shifts the refined-cell peaks by the fitted zero-shift and "
+                 "sample displacement so they align with the observed peaks. "
+                 "Uncheck to plot the Bragg positions of the refined cell.")
 
     fig_fit = go.Figure()
     if x_win.size:
@@ -1029,10 +1468,12 @@ def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
              f"initial 2θ = {r['two_theta']:.3f}°" for r in refl_init],
             name="Calc (initial cell)", color="rgba(255,165,0,0.55)", width=1.5)
     if refl_refined:
-        if apply_disp:
-            ref_tt = [r["two_theta"] + float(_displacement_2theta(
-                r["two_theta"], disp, radius_mm)) for r in refl_refined]
-            disp_note = " (displacement-corrected)"
+        if apply_corr:
+            ref_tt = [r["two_theta"] + (zero or 0.0) for r in refl_refined]
+            if disp is not None:
+                ref_tt = [tt + float(_displacement_2theta(tt, disp, radius_mm))
+                          for tt in ref_tt]
+            disp_note = " (corrected)"
         else:
             ref_tt = [r["two_theta"] for r in refl_refined]
             disp_note = ""
@@ -1105,9 +1546,9 @@ def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
     if refined_now:
         extra = []
         if result["zero"] is not None:
-            extra.append(f"zero-shift = {result['zero']:.4f}°")
+            extra.append(f"zero-shift = {_with_error(result['zero'], result['errors'].get('_zero'))}°")
         if result["disp"] is not None:
-            extra.append(f"sample displacement = {result['disp']:.4f} mm "
+            extra.append(f"sample displacement = {_with_error(result['disp'], result['errors'].get('_disp'))} mm "
                          f"(R = {stored['radius_mm']:.0f} mm)")
         if extra:
             st.markdown("**Instrumental corrections:** " + ", ".join(extra))
@@ -1131,7 +1572,10 @@ def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
     st.dataframe(pd.DataFrame(rows).set_index("Parameter"), width="stretch")
     st.caption("**Status** — *refined*: optimised against the peaks; "
                "*fixed (not refined)*: independent but left at its initial "
-               "value; *…(symmetry)*: determined by the crystal system.")
+               "value; *…(symmetry)*: determined by the crystal system. The 1σ "
+               "errors come from the scatter of the peaks. They do not include "
+               "errors of the wavelength or alignment, and are too small if "
+               "many peaks overlap.")
 
     # Observed vs calculated peak positions (initial and refined).
     obs_table = []
@@ -1149,12 +1593,18 @@ def _render_fit_results(stored, x_win, y_win, y_top, tt_min, tt_max):
     df_obs = pd.DataFrame(obs_table)
     st.markdown("#### Peak positions: observed vs calculated")
     st.dataframe(df_obs, width="stretch", hide_index=True)
+    if result["n_blended"]:
+        st.caption(
+            f"{result['n_blended']} peak(s) contain several unresolved "
+            "reflections. They are compared with the intensity-weighted mean "
+            "position, and the table names the strongest or nearest one.")
 
     if unmatched:
         st.warning(
-            f"{len(unmatched)} peak(s) were **not indexed** within "
-            f"{stored['tol_deg']:.2f}° and were excluded: "
-            + ", ".join(f"{r['obs']:.3f}°" for r in unmatched))
+            f"{len(unmatched)} peak(s) were **left out** of the fit because no "
+            "reflection of the refined cell agrees with them: "
+            + ", ".join(f"{r['obs']:.3f}°" for r in unmatched)
+            + ". They may belong to another phase.")
 
     # Downloads.
     summary = pd.DataFrame(rows)
@@ -1177,7 +1627,6 @@ def _parse_number_blob(text):
     """Extract a sorted list of floats from free-form text."""
     if not text:
         return []
-    import re
     vals = []
     for tok in re.split(r"[\s,;]+", str(text).strip()):
         if not tok:

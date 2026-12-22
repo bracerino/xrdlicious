@@ -40,6 +40,7 @@ _SKIP_PREFIXES = (
     "$",
     "mp_", "cod_", "aflow_", "mc3d_", "alexandria_",   # database search results / selections
     "latfit_peaktext",    # per-file peak lists
+    "se_wasm_", "wasm_chart_", "se_last_edit", "se_edit_applied", "se_source_fingerprint",
     "se_lat_",            # per-file lattice edits
     "_pageview",
 )

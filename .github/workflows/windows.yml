@@ -1,0 +1,33 @@
+name: Windows installer
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: rustup target add wasm32-unknown-unknown
+      - run: python rust-ui/build.py
+      - run: python windows/stage.py
+      - name: Build installer
+        run: |
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DBuildVersion=0.9.0.${{ github.run_number }}" windows\setup.iss
+      - name: Install for current user and test the installed runtime
+        run: |
+          $setup = Start-Process windows\output\XRDlicious-Setup-x64.exe -ArgumentList '/VERYSILENT','/NORESTART' -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          Set-Location "$env:LOCALAPPDATA\Programs\XRDlicious\calculator"
+          & ..\runtime\python.exe -I -B "$env:GITHUB_WORKSPACE\windows\smoke.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XRDlicious-Windows-x64
+          path: windows/output/XRDlicious-Setup-x64.exe
+          if-no-files-found: error

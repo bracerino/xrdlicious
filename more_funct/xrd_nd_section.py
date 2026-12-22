@@ -1,8 +1,6 @@
 import io
 import itertools
-import os
 import re
-import tempfile
 
 import time
 import numpy as np
@@ -26,7 +24,7 @@ except ImportError:
     HAS_RUST = False
 
 from helpers import (
-    load_structure,
+    load_structure, structure_fingerprint,
     get_full_conventional_structure_diffra,
     use_structures_as_is,
     format_cif_space_group,
@@ -78,12 +76,12 @@ MULTI_COMPONENT_PRESETS = {
         "labels": ["Kα1", "Kα2", "Kβ"],
     },
     "Cr(Ka1+Ka2)": {
-        "wavelengths": [0.22897, 0.22888],
+        "wavelengths": [0.22897, 0.22936],
         "factors": [1.0, 1 / 2.0],
         "labels": ["Kα1", "Kα2"],
     },
     "Cr(Ka1+Ka2+Kb1)": {
-        "wavelengths": [0.22897, 0.22888, 0.208],
+        "wavelengths": [0.22897, 0.22936, 0.208],
         "factors": [1.0, 1 / 2.0, 1 / 9.0],
         "labels": ["Kα1", "Kα2", "Kβ"],
     },
@@ -108,12 +106,12 @@ MULTI_COMPONENT_PRESETS = {
         "labels": ["Kα1", "Kα2", "Kβ"],
     },
     "Ag(Ka1+Ka2)": {
-        "wavelengths": [0.0561, 0.05634],
+        "wavelengths": [0.05594, 0.05634],
         "factors": [1.0, 1 / 2.0],
         "labels": ["Kα1", "Kα2"],
     },
     "Ag(Ka1+Ka2+Kb1)": {
-        "wavelengths": [0.0561, 0.05634, 0.0496],
+        "wavelengths": [0.05594, 0.05634, 0.0496],
         "factors": [1.0, 1 / 2.0, 1 / 9.0],
         "labels": ["Kα1", "Kα2", "Kβ"],
     },
@@ -143,7 +141,7 @@ PRESET_WAVELENGTHS = {
     "MoKb1": 0.064,
     "Chromium (CrKa1)": 0.22897,
     "Cr(Ka1+Ka2)": 0.229,
-    "CrKa2": 0.22888,
+    "CrKa2": 0.22936,
     "Cr(Ka1+Ka2+Kb1)": 0.22775471,
     "CrKb1": 0.208,
     "Iron (FeKa1)": 0.19360,
@@ -156,7 +154,7 @@ PRESET_WAVELENGTHS = {
     "CoKa2": 0.17927,
     "Co(Ka1+Ka2+Kb1)": 0.1781100,
     "CoKb1": 0.163,
-    "Silver (AgKa1)": 0.0561,
+    "Silver (AgKa1)": 0.05594,
     "AgKa2": 0.05634,
     "Ag(Ka1+Ka2)": 0.0561,
     "AgKb1": 0.0496,
@@ -301,24 +299,10 @@ def _is_zero_hkl(hkl_group):
     return False
 
 
-def _file_fingerprint(f):
-    try:
-        size = f.size
-    except AttributeError:
-        try:
-            pos = f.tell()
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(pos)
-        except Exception:
-            size = 0
-    return (f.name, size)
-
-
 def _cache_key(uploaded_files, wavelength_A, diffraction_choice,
                use_debye_waller, debye_waller_factors_per_file, preset_choice,
                two_theta_min=0.01, two_theta_max=179.9, as_is=False):
-    file_key = tuple(sorted(_file_fingerprint(f) for f in uploaded_files))
+    file_key = tuple(sorted(structure_fingerprint(f) for f in uploaded_files))
     dw_key = None
     if use_debye_waller and debye_waller_factors_per_file:
         dw_key = tuple(
@@ -380,15 +364,7 @@ def _load_mg_structure(file, as_is=None):
 
     if not file.name.lower().endswith(".cif"):
         cif_writer = CifWriter(mg, symprec=0.01)
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".cif",
-                                         delete=False) as tmp:
-            cif_writer.write_file(tmp.name)
-            tmp_path = tmp.name
-        try:
-            mg = PmgStructure.from_file(tmp_path)
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        mg = PmgStructure.from_str(str(cif_writer), fmt="cif")
 
     return get_full_conventional_structure_diffra(mg)
 
@@ -484,7 +460,7 @@ def _classify_symmetry_change(orig, conv, file_sg, det_symbol, det_number):
 
 def _uploaded_files_key(uploaded_files):
     """Fingerprint of the current set of uploaded files."""
-    return tuple(sorted(_file_fingerprint(f) for f in uploaded_files or []))
+    return tuple(sorted(structure_fingerprint(f) for f in uploaded_files or []))
 
 
 def _symmetry_change_report(uploaded_files):
@@ -957,9 +933,11 @@ def _process_for_display(raw_patterns, two_theta_min, two_theta_max,
 
         y_dense = np.zeros_like(_DENSE_X)
         if peak_representation == "Delta (stick)":
-            for peak, inten in zip(fx, fy):
-                idx = int(np.argmin(np.abs(_DENSE_X - peak)))
-                y_dense[idx] += inten
+            # Binary search instead of scanning all 8,000 bins per reflection.
+            # Preserve the left bin on ties, including repeated peak positions.
+            right = np.clip(np.searchsorted(_DENSE_X, fx), 1, len(_DENSE_X) - 1)
+            use_left = np.abs(fx - _DENSE_X[right-1]) <= np.abs(_DENSE_X[right] - fx)
+            np.add.at(y_dense, right - use_left.astype(int), fy)
         else:
             for peak, inten in zip(fx, fy):
                 if use_scherrer or use_caglioti:
@@ -2575,7 +2553,7 @@ def _debye_waller_ui():
             st.session_state.debye_waller_factors_per_file[fkey] = {}
         st.markdown(f"**{fkey}**")
         try:
-            struct = load_structure(fkey)
+            struct = load_structure(file)
             elems = sorted({
                 sp.symbol
                 for site in struct

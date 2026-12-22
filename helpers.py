@@ -1763,34 +1763,50 @@ def render_cif_repair_notes(container=None):
             target.caption(f"ℹ️ **{name}**: {note}")
 
 
+def structure_fingerprint(upload):
+    """Same-length CIF edits must invalidate the viewer and diffraction caches."""
+    import hashlib
+    return (upload.name, hashlib.blake2b(upload.getbuffer(), digest_size=16).hexdigest())
+
+
+@st.cache_data(max_entries=32, scope="session", show_spinner=False)
+def _parse_uploaded_cif(content):
+    structure, notes = parse_cif_content(content)
+    try:
+        info = extract_cif_space_group(content)
+    except (ValueError, KeyError, TypeError):
+        info = None
+    return structure, notes, info
+
+
 def load_structure(file_or_name):
-    if isinstance(file_or_name, str):
-        filename = file_or_name
-    else:
-        filename = file_or_name.name
-        with open(filename, "wb") as f:
-            f.write(file_or_name.getbuffer())
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    uploaded = not isinstance(file_or_name, str)
+    filename = file_or_name.name if uploaded else file_or_name
     if filename.lower().endswith(".cif"):
-        with open(filename, "r", errors="ignore") as f:
-            cif_content = f.read()
-        mg_structure, cif_notes = parse_cif_content(cif_content)
-        record_cif_repair(filename, cif_notes)
-        try:
-            sg_info = extract_cif_space_group(cif_content)
-            if sg_info:
-                mg_structure.properties["cif_space_group"] = sg_info
-                st.session_state.setdefault("cif_space_groups", {})[filename] = sg_info
-        except Exception:
-            pass
-    elif filename.lower().endswith(".data"):
-        filename = filename.replace(".data", ".lmp")
-        mg_structure = _load_lammps_data(filename)
-    elif filename.lower().endswith(".lmp"):
-        mg_structure = _load_lammps_data(filename)
-    else:
-        atoms = read(filename)
-        mg_structure = AseAtomsAdaptor.get_structure(atoms)
-    return mg_structure
+        raw = file_or_name.getvalue() if uploaded else Path(filename).read_bytes()
+        structure, notes, info = _parse_uploaded_cif(raw.decode("utf-8", errors="ignore"))
+        record_cif_repair(filename, notes)
+        if info:
+            structure.properties["cif_space_group"] = info
+        st.session_state.setdefault("cif_space_groups", {})[filename] = info
+        return structure
+
+    def load_path(path):
+        if path.lower().endswith((".lmp", ".data")):
+            return _load_lammps_data(path)
+        return AseAtomsAdaptor.get_structure(read(path))
+
+    if not uploaded:
+        return load_path(filename)
+    # Some ASE readers need a filename for format inference. Never overwrite
+    # a user's files in the installation directory to satisfy those readers.
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / Path(filename).name
+        path.write_bytes(file_or_name.getvalue())
+        return load_path(str(path))
 
 
 def lattice_same_conventional_vs_primitive(structure):

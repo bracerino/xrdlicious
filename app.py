@@ -1439,22 +1439,6 @@ if uploaded_files_user_sidebar:
 else:
     uploaded_files = st.session_state['uploaded_files']
 
-if uploaded_files:
-    species_set = set()
-    for file in uploaded_files:
-        with open(file.name, "wb") as f:
-            f.write(file.getbuffer())
-        structure = load_structure(file)
-        for atom in structure:
-            if atom.is_ordered:
-                species_set.add(atom.specie.symbol)
-            else:
-                for sp in atom.species:
-                    species_set.add(sp.symbol)
-    species_list = sorted(species_set)
-else:
-    species_list = []
-
 if "current_structure" not in st.session_state:
     st.session_state["current_structure"] = None
 

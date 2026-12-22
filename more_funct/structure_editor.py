@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import py3Dmol
+from more_funct import rust_ui
 from pymatgen.core import Structure, Lattice as PmgLattice
 from pymatgen.io.cif import CifWriter
 from pymatgen.io.ase import AseAtomsAdaptor
@@ -17,7 +18,7 @@ from more_funct.coordination import (
 )
 
 from helpers import (
-    load_structure, identify_structure_type, jmol_colors, add_box,
+    load_structure, structure_fingerprint, identify_structure_type, jmol_colors, add_box,
     extract_cif_space_group, format_cif_space_group, use_structures_as_is,
     get_full_conventional_structure_diffra,
 )
@@ -339,25 +340,17 @@ def _cif_space_group_info(structure, selected_file):
 
     info = None
     if str(selected_file).lower().endswith(".cif"):
-        # Structures added from the databases / editor are written to disk as CIF,
-        # so read the file directly when it was never routed through load_structure.
-        try:
-            with open(selected_file, "r", errors="ignore") as f:
-                info = extract_cif_space_group(f.read())
-        except Exception:
-            info = None
-        if info is None:
-            for uf in st.session_state.get("uploaded_files", []):
-                if getattr(uf, "name", None) == selected_file:
-                    try:
-                        data = uf.getvalue()
-                        info = extract_cif_space_group(
-                            data.decode("utf-8", errors="ignore")
-                            if isinstance(data, bytes) else str(data)
-                        )
-                    except Exception:
-                        info = None
-                    break
+        for uf in st.session_state.get("uploaded_files", []):
+            if getattr(uf, "name", None) == selected_file:
+                try:
+                    data = uf.getvalue()
+                    info = extract_cif_space_group(
+                        data.decode("utf-8", errors="ignore")
+                        if isinstance(data, bytes) else str(data)
+                    )
+                except Exception:
+                    info = None
+                break
     cached[selected_file] = info
     return info
 
@@ -1163,8 +1156,21 @@ def _lattice_section(structure, selected_file):
             )
             override = st.checkbox("Override symmetry constraints (allow editing all parameters)",
                                    value=False, key=f"se_override_{selected_file}")
+            applied_key = f"se_rust_system_{selected_file}"
             if override:
                 crystal_system = "triclinic"
+            elif applied_key in st.session_state:
+                # A new symmetry was applied in the Rust editor. Its constraints
+                # must not alter the applied cell, e.g. for an unusual axis choice.
+                crystal_system = st.session_state[applied_key] or "triclinic"
+                cell = st.session_state[lat_key]
+                equal_ab = abs(cell["a"] - cell["b"]) < 1e-5
+                equal_ac = abs(cell["a"] - cell["c"]) < 1e-5
+                if ((crystal_system in ("cubic", "tetragonal", "trigonal", "hexagonal") and not equal_ab)
+                        or (crystal_system == "cubic" and not equal_ac)):
+                    crystal_system = "triclinic"
+                st.caption(f"Applied in the Rust editor: "
+                           f"{st.session_state[applied_key] or 'no lattice constraints'}")
         except Exception:
             crystal_system = "triclinic"
             st.warning("Could not determine crystal system — all parameters editable.")
@@ -1179,6 +1185,13 @@ def _lattice_section(structure, selected_file):
         "triclinic":    {"modifiable": ["a", "b", "c", "alpha", "beta", "gamma"],  "hint": "All free"},
         "unknown":      {"modifiable": ["a", "b", "c", "alpha", "beta", "gamma"],  "hint": "All free"},
     }
+    if crystal_system == "trigonal":
+        cell = st.session_state[lat_key]
+        if (np.ptp([cell[k] for k in ("alpha", "beta", "gamma")]) < 1e-3
+                and np.ptp([cell[k] for k in "abc"]) < 1e-3):
+            params_info["trigonal"] = {"modifiable": ["a", "alpha"], "hint": "a = b = c, α = β = γ"}
+        else:
+            params_info["trigonal"] = params_info["hexagonal"]
     info = params_info.get(crystal_system, params_info["triclinic"])
     modifiable = info["modifiable"]
     st.caption(f"Constraints: {info['hint']}")
@@ -1216,7 +1229,7 @@ def _lattice_section(structure, selected_file):
             new_c = st.number_input("c (Å)", value=float(stored["c"]), min_value=0.1, max_value=len_max,
                                     step=0.001, format="%.5f", key=f"se_c_{selected_file}")
         else:
-            fixed_c = new_a if crystal_system == "cubic" else stored["c"]
+            fixed_c = new_a if crystal_system in ("cubic", "trigonal") else stored["c"]
             st.text_input("c (Å)", value=f"{fixed_c:.5f}", disabled=True)
             new_c = fixed_c
 
@@ -1235,8 +1248,7 @@ def _lattice_section(structure, selected_file):
             new_beta = st.number_input("β (°)", value=float(stored["beta"]), min_value=0.1, max_value=179.9,
                                        step=0.01, format="%.5f", key=f"se_beta_{selected_file}")
         else:
-            if (crystal_system == "trigonal" and "alpha" in modifiable
-                    and abs(stored["beta"] - 90.0) > 1e-3):
+            if crystal_system == "trigonal" and "alpha" in modifiable:
                 fixed_be = new_alpha        # rhombohedral cell: β follows α
             else:
                 fixed_be = stored["beta"]
@@ -1247,8 +1259,7 @@ def _lattice_section(structure, selected_file):
             new_gamma = st.number_input("γ (°)", value=float(stored["gamma"]), min_value=0.1, max_value=179.9,
                                         step=0.01, format="%.5f", key=f"se_gamma_{selected_file}")
         else:
-            if (crystal_system == "trigonal" and "alpha" in modifiable
-                    and abs(stored["gamma"] - 120.0) > 1e-3):
+            if crystal_system == "trigonal" and "alpha" in modifiable:
                 fixed_ga = new_alpha        # rhombohedral cell: γ follows α
             else:
                 fixed_ga = stored["gamma"]
@@ -1264,11 +1275,13 @@ def _atoms_section(atoms, structure, selected_file):
     atoms = list(st.session_state.get("se_atoms") or atoms)
     updated_atoms = list(atoms)
 
+    has_labels = all(a.get("wyckoff", "-") != "-" for a in atoms)
     use_unique = st.checkbox(
         "✨ Show & edit unique Wyckoff positions only (changes propagate to all equivalent atoms)",
-        value=True, key=f"se_unique_{selected_file}",
+        value=has_labels, disabled=not has_labels, key=f"se_unique_{selected_file}",
     )
 
+    use_unique = use_unique and has_labels
     show_add = st.checkbox("➕ Add new atomic site", value=False, key=f"se_show_add_{selected_file}")
     if show_add:
         with st.container(border=True):
@@ -1540,7 +1553,10 @@ def run_structure_editor(uploaded_files):
     # search" is on, the structure shown and edited here is the standardized
     # conventional cell, so the visualization matches the calculated pattern.
     as_is = use_structures_as_is()
+    source = uploaded_files[file_options.index(selected_file)]
+    fingerprint = structure_fingerprint(source)
     if (selected_file != st.session_state["se_selected_file"]
+            or fingerprint != st.session_state.get("se_source_fingerprint")
             or st.session_state.get("se_loaded_as_is") != as_is):
         st.session_state["se_selected_file"]     = selected_file
         st.session_state["se_current_structure"] = None
@@ -1559,14 +1575,11 @@ def run_structure_editor(uploaded_files):
                     and k not in _keep and selected_file in k):
                 del st.session_state[k]
         try:
-            structure = load_structure(selected_file)
-        except Exception:
-            try:
-                from ase.io import read as ase_read
-                structure = AseAtomsAdaptor.get_structure(ase_read(selected_file))
-            except Exception as e:
-                st.error(f"Could not load {selected_file}: {e}")
-                return _merge_uploaded_files(uploaded_files)
+            structure = load_structure(source)
+            st.session_state["se_source_fingerprint"] = fingerprint
+        except Exception as e:
+            st.error(f"Could not load {selected_file}: {e}")
+            return _merge_uploaded_files(uploaded_files)
         uploaded_cell = structure
         if not as_is:
             try:
@@ -1718,7 +1731,7 @@ def run_structure_editor(uploaded_files):
         render_atoms = atoms if atoms is not None else _load_atoms_from_structure(structure)
         stored_lat = st.session_state.get(f"se_lat_{selected_file}")
         try:
-            if atoms is not None and stored_lat:
+            if stored_lat:
                 preview_lattice = PmgLattice.from_parameters(
                     stored_lat["a"], stored_lat["b"], stored_lat["c"],
                     stored_lat["alpha"], stored_lat["beta"], stored_lat["gamma"])
@@ -1728,6 +1741,24 @@ def run_structure_editor(uploaded_files):
         except Exception:
             preview_struct = structure
 
+        if rust_ui.AVAILABLE:
+            rust_ui.highlight_switch("use_rust_viewer")
+        fast = rust_ui.AVAILABLE and st.toggle(
+            "Rust viewer & atom editor", value=True, key="use_rust_viewer",
+            help="Turn on to drag atoms and compare live diffraction patterns. Turn off for advanced coordination and supercells.")
+        if fast:
+            if st.session_state.pop("se_edit_applied", False):
+                st.success("Edits applied. Use Add to Calculator to calculate a new pattern, "
+                           "or Export Structure to save. Wyckoff labels have been cleared.")
+            system = None
+            if not as_is:
+                try:
+                    system = SpacegroupAnalyzer(structure).get_crystal_system()
+                except Exception:
+                    st.caption("Lattice symmetry unavailable. All parameters are independent.")
+            rust_ui.render_editor(render_atoms, preview_struct.lattice, selected_file, ELEMENTS, system)
+
+    def advanced_view():
         viz_left, viz_right = st.columns([1, 3])
         with viz_left:
             _size_col, _cellw_col = st.columns(2)
@@ -1998,6 +2029,10 @@ def run_structure_editor(uploaded_files):
                         _seen_tables.add(_tkey)
                         _render_coordination_table(_pd)
 
+    if not fast:
+        with tab_viz:
+            advanced_view()
+
     with tab_sym:
         st.markdown(
             "<div style='background:#eef2ff;border-left:4px solid #6366f1;border-radius:6px;"
@@ -2145,10 +2180,13 @@ def run_structure_editor(uploaded_files):
             new_a, new_b, new_c, new_alpha, new_beta, new_gamma, lat_key = _lattice_section(structure, selected_file)
         # Stored before the add panel is drawn, so its preview and the added
         # structure use the values just entered.
+        previous_lattice = st.session_state.get(lat_key)
         st.session_state[lat_key] = {
             "a": new_a, "b": new_b, "c": new_c,
             "alpha": new_alpha, "beta": new_beta, "gamma": new_gamma,
         }
+        if previous_lattice and previous_lattice != st.session_state[lat_key]:
+            st.rerun()
         with add_col, st.container(border=True):
             _render_add_section("lat", compact=True)
         st.markdown("<br><br>", unsafe_allow_html=True)
@@ -2160,7 +2198,7 @@ def run_structure_editor(uploaded_files):
             key=f"se_load_atoms_cb_{selected_file}",
         )
         if load_atoms_check and not st.session_state.get("se_atoms_loaded"):
-            st.session_state["se_atoms"]        = _load_atoms_from_structure(structure)
+            st.session_state["se_atoms"] = st.session_state.get("se_atoms") or _load_atoms_from_structure(structure)
             st.session_state["se_atoms_loaded"] = True
         if not load_atoms_check and st.session_state.get("se_atoms_loaded"):
             st.session_state["se_atoms_loaded"] = False
@@ -2176,6 +2214,8 @@ def run_structure_editor(uploaded_files):
             # Stored before the add panel is drawn, so its preview and the
             # added structure include the edits just made.
             st.session_state["se_atoms"] = updated_atoms
+            if updated_atoms != atoms:
+                st.rerun()
             with add_col, st.container(border=True):
                 _render_add_section("atoms", compact=True)
             st.markdown("<br><br>", unsafe_allow_html=True)

@@ -7,3 +7,7 @@ xrdlicious_settings.json
 # Python
 __pycache__/
 *.pyc
+
+/rust-ui/target/
+/windows/stage/
+/windows/output/
