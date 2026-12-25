@@ -1156,21 +1156,8 @@ def _lattice_section(structure, selected_file):
             )
             override = st.checkbox("Override symmetry constraints (allow editing all parameters)",
                                    value=False, key=f"se_override_{selected_file}")
-            applied_key = f"se_rust_system_{selected_file}"
             if override:
                 crystal_system = "triclinic"
-            elif applied_key in st.session_state:
-                # A new symmetry was applied in the Rust editor. Its constraints
-                # must not alter the applied cell, e.g. for an unusual axis choice.
-                crystal_system = st.session_state[applied_key] or "triclinic"
-                cell = st.session_state[lat_key]
-                equal_ab = abs(cell["a"] - cell["b"]) < 1e-5
-                equal_ac = abs(cell["a"] - cell["c"]) < 1e-5
-                if ((crystal_system in ("cubic", "tetragonal", "trigonal", "hexagonal") and not equal_ab)
-                        or (crystal_system == "cubic" and not equal_ac)):
-                    crystal_system = "triclinic"
-                st.caption(f"Applied in the Rust editor: "
-                           f"{st.session_state[applied_key] or 'no lattice constraints'}")
         except Exception:
             crystal_system = "triclinic"
             st.warning("Could not determine crystal system — all parameters editable.")
@@ -1529,11 +1516,16 @@ def run_structure_editor(uploaded_files):
         st.session_state["se_stored_orient"] = {"active": False}
 
     file_options = [f.name for f in uploaded_files]
+    selector = st.container()
+    # Adding an edited structure changes the list, not the selection.
+    keep = st.session_state.pop("se_keep_selected", None)
+    if keep in file_options:
+        st.session_state[_SELECT_KEY] = keep
     if len(file_options) > 1:
         # A structure that was removed meanwhile must not stay selected.
         if st.session_state.get(_SELECT_KEY) not in file_options:
             st.session_state.pop(_SELECT_KEY, None)
-        sel_col, prev_col, next_col = st.columns(
+        sel_col, prev_col, next_col = selector.columns(
             [12, 1, 1], vertical_alignment="bottom")
         with sel_col:
             selected_file = st.selectbox(
@@ -1747,16 +1739,21 @@ def run_structure_editor(uploaded_files):
             "Rust viewer & atom editor", value=True, key="use_rust_viewer",
             help="Turn on to drag atoms and compare live diffraction patterns. Turn off for advanced coordination and supercells.")
         if fast:
-            if st.session_state.pop("se_edit_applied", False):
-                st.success("Edits applied. Use Add to Calculator to calculate a new pattern, "
-                           "or Export Structure to save. Wyckoff labels have been cleared.")
+            # The containers keep the position of the viewer on the page. It
+            # would otherwise reload when a message or the selector appears.
+            with st.container():
+                added = st.session_state.pop("se_edit_applied", None)
+                if added:
+                    st.success(f"Added `{added}` as a new structure. It is included in the "
+                               f"calculations. `{selected_file}` is unchanged.")
             system = None
             if not as_is:
                 try:
                     system = SpacegroupAnalyzer(structure).get_crystal_system()
                 except Exception:
                     st.caption("Lattice symmetry unavailable. All parameters are independent.")
-            rust_ui.render_editor(render_atoms, preview_struct.lattice, selected_file, ELEMENTS, system)
+            rust_ui.render_editor(render_atoms, preview_struct.lattice, selected_file, ELEMENTS, system,
+                                  taken=file_options)
 
     def advanced_view():
         viz_left, viz_right = st.columns([1, 3])

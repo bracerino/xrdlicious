@@ -86,7 +86,7 @@ function inspect() {
   const pending=$("apply").dataset.pending==="true";
   $("apply").disabled=placing || !pending;
   $("apply").textContent=pending ? "● Apply edits" : "Apply edits";
-  $("apply").title=pending ? "Send these edits to the calculator" : "No edits to apply";
+  $("apply").title=pending ? "Add the edited structure to the calculator under this name" : "No edits to apply";
   $("place").hidden = $("cancel").hidden = $("placementHelp").hidden = !placing;
   $("candidate").hidden = !placing;
   $("wrapText").textContent=placing ? "Wrap into cell on placement" : "Wrap into cell after drag";
@@ -111,7 +111,7 @@ function inspect() {
   $("lock").disabled=!editing || placing;
   $("system").textContent=rules.name+" · "+(locked?rules.rule:"All parameters independent");
   params.forEach((input,i)=>input.disabled=!editing || placing || (locked && rules.dependent(i)));
-  $("apply").hidden = !embedded || !editing;
+  $("apply").hidden = $("nameLabel").hidden = !embedded || !editing;
   $("remove").disabled=model.sites.length===1;
   $("remove").textContent=site?.species.length>1 ? "Delete site" : "Delete atom";
   $("edit").setAttribute("aria-pressed", editing);
@@ -512,7 +512,12 @@ setupSymmetry({
     change("replace",{model:found.ideal});
   }
 });
-export const crystalSystem = () => system;
+// The calculator has stored these edits. Later ones are pending again.
+export function applied(sent) {
+  loadedModel=signature(sent);
+  $("apply").dataset.pending = signature(model)!==loadedModel;
+  inspect();
+}
 $("plus").onclick = () => magnify(1.2);
 $("minus").onclick = () => magnify(1/1.2);
 canvas.onwheel = e => {e.preventDefault();magnify(Math.exp(-e.deltaY*.001));};

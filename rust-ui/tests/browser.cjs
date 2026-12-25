@@ -481,34 +481,61 @@ async function drag(page, root) {
   return value;
 }
 
-// Apply a tetragonal symmetry to a strained cubic cell. The Python lattice
-// panel must keep the new cell instead of restoring the cubic constraints.
-async function appliedSymmetry(page) {
+// Apply adds a new structure and leaves the open one and the viewer alone.
+async function namedStructures(page) {
   await page.getByText("Load SrTiO₃ example").first().click();
   const f=page.locator('iframe[src*="xrd_workspace"]').first().contentFrame();
   const badge=text=>f.locator("#groupBadge").filter({hasText:text}).waitFor();
+  const name=f.locator("#newName"), apply=f.locator("#apply"), c=f.locator("#parameters input").nth(2);
+  const added=text=>page.getByText("Added "+text+" as a new structure").waitFor();
   await badge("221");
   if (!/Editing/.test(await f.locator("#edit").innerText())) await f.locator("#edit").click();
+  assert.equal(await name.inputValue(),"SrTiO3_edited");
+  assert(await apply.isDisabled());
   await tab(f,"Cell");
   await f.locator("#lock").uncheck();
-  const c=f.locator("#parameters input").nth(2);
   await c.fill("4.1");
   await c.blur();
   await badge("P4/mmm (123)");
-  await tab(f,"Atoms");
-  await f.locator("#site").selectOption("1");
-  await f.locator("#coords input").nth(2).fill("0.5005");
-  await f.locator("#coords input").nth(2).blur();
-  await tab(f,"Symmetry");
-  await f.locator("#snap").filter({hasText:"Apply P4/mmm (123)"}).click();
-  await f.locator("#apply").click();
-  await page.getByText(/Edits applied/).waitFor();
-  await badge("P4/mmm (123)");
+  await f.locator("#octahedra").click();
+  await tab(f,"Polyhedra");
+  await f.locator("#addSet").click();
+  // Marks this document. A reloaded viewer would lose it.
+  await f.locator("body").evaluate(()=>{window.kept=true;});
+  await name.fill("STO strained");
+  await apply.click();
+  await added("STO strained.cif");
+  await f.locator("#apply:disabled").waitFor();
+  const unchanged=async()=>{
+    assert(await f.locator("body").evaluate(()=>window.kept),"the viewer does not reload");
+    assert.equal(Number(await c.inputValue()),4.1);
+    assert.equal(await f.locator(".set").count(),2);
+    assert(await f.locator("#undo").isEnabled());
+  };
+  await unchanged();
+  assert.equal(await page.locator(".st-key-se_select_structure input").first().inputValue(),"SrTiO3.cif");
+  // A further variant gets a name of its own.
+  await f.locator("#newName").evaluate(async n=>{while (n.value!=="STO strained_2") await new Promise(r=>setTimeout(r,30));});
+  await tab(f,"Cell");
+  await c.fill("4.2");
+  await c.blur();
+  await name.fill("STO strained");
+  await apply.click();
+  await added("STO strained_2.cif");
+  assert.equal(Number(await c.inputValue()),4.2);
+  if (process.env.APPLY_IMAGE) await page.screenshot({path:process.env.APPLY_IMAGE});
+  const chart=page.locator('[data-testid="stPlotlyChart"]');
+  await chart.getByText(/STO strained_2/).first().waitFor({state:"attached"});
+  // The original is untouched, and the new structure opens with its own cell.
+  await page.getByRole("tab",{name:/Lattice Parameters/}).first().click();
+  assert.equal(await page.locator('[class*="st-key-se_a_"] input').first().inputValue(),"3.90590");
+  await page.getByRole("tab",{name:/Visualization/}).first().click();
+  await page.locator(".st-key-se_select_structure [role=combobox], .st-key-se_select_structure input").first().click();
+  await page.getByRole("option",{name:"STO strained.cif"}).click();
+  await badge(/^P4\/mmm \(123\)$/);
   await tab(f,"Cell");
   assert.match(await f.locator("#system").innerText(),/^Tetragonal · b = a/);
-  assert(await f.locator("#lock").isChecked());
   assert.equal(Number(await c.inputValue()),4.1);
-  await page.getByText(/Applied in the Rust editor: tetragonal/).waitFor({state:"attached"});
 }
 
 async function main() {
@@ -524,7 +551,7 @@ async function main() {
       second.setDefaultTimeout(8000);
       second.on("pageerror", e=>errors.push(e.message));
       await second.goto(process.argv[2]);
-      await appliedSymmetry(second);
+      await namedStructures(second);
       await second.close();
       await p.getByText("Load SrTiO₃ example").first().click();
       const frames=p.locator('iframe[src*="xrd_workspace"]');
@@ -539,24 +566,20 @@ async function main() {
       const edited = await comparison();
       assert.match(await viewer.locator("#apply").innerText(),/●/);
       await viewer.locator("#apply").click();
-      await p.getByText(/Edits applied/).waitFor();
-      await viewer.locator("#site").selectOption("1");
-      assert(Math.abs(Number(await viewer.locator("#coords input").first().inputValue())-value)<1e-5);
-      assert.equal(Number(await viewer.locator("#parameters input").first().inputValue()),4.1);
-      assert.equal(await viewer.locator("#species input").first().inputValue(),"Fe");
-      assert.equal(Number(await viewer.locator("#species input").last().inputValue()),0.7);
-      await viewer.locator("#status").filter({hasText:/peaks/}).waitFor();
-      await p.waitForTimeout(200);
+      await p.getByText("Added SrTiO3_edited.cif as a new structure").waitFor();
+      await viewer.locator("#apply:disabled").waitFor();
       assert((await comparison())===edited,"Apply keeps the original pattern for comparison");
-      assert(await viewer.locator("#apply").isDisabled(),"nothing left to apply");
       assert(await viewer.locator("#revert").isEnabled(),"original stays available after Apply");
-      await p.getByText("Atomic Sites",{exact:false}).first().click();
-      await p.getByText("Load & edit atomic positions").first().click();
-      await p.locator('[class*="st-key-se_x_"] input').first().waitFor();
-      const xs=await p.locator('[class*="st-key-se_x_"] input').evaluateAll(nodes=>nodes.map(n=>Number(n.value)));
-      assert(xs.some(x=>Math.abs(x-value)<1e-5), "edited site in table");
-      await p.locator('[class*="st-key-se_add_"][class*="_atoms"] button').first().click();
-      await chart.getByText(/MODIFIED/).first().waitFor({state:"attached",timeout:8000});
+      await chart.getByText(/SrTiO3_edited/).first().waitFor({state:"attached",timeout:8000});
+      // The table of the new structure holds the mixed site and its position.
+      await p.locator(".st-key-se_select_structure [role=combobox], .st-key-se_select_structure input").first().click();
+      await p.getByRole("option",{name:"SrTiO3_edited.cif"}).click();
+      await viewer.locator("#site option",{hasText:"Fe"}).waitFor({state:"attached"});
+      const names=await viewer.locator("#site option").allInnerTexts();
+      await viewer.locator("#edit").click();
+      await viewer.locator("#site").selectOption(String(names.findIndex(t=>t.includes("Fe"))-1));
+      assert.equal(Number(await viewer.locator("#species input").last().inputValue()),0.7);
+      assert.equal(Number(await viewer.locator("#parameters input").first().inputValue()),4.1);
       await p.getByText("Visualization",{exact:false}).first().click();
       await p.getByText("Rust viewer & atom editor").first().click();
       await p.getByText("Coordination polyhedra").first().waitFor({timeout:8000});

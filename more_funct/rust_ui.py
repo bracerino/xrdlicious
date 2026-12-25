@@ -1,10 +1,15 @@
 """Shared Rust/Wasm viewer and chart for the Streamlit calculator."""
 import hashlib
+import io
+import itertools
+import re
 from pathlib import Path
 
 import numpy as np
 import orjson
 import streamlit as st
+from pymatgen.core import Lattice, Structure
+from pymatgen.io.cif import CifWriter
 from streamlit.components.v1 import declare_component
 
 _WEB = Path(__file__).resolve().parents[1] / "rust-ui" / "web"
@@ -64,24 +69,55 @@ def highlight_switch(key):
     </style>""")
 
 
-def render_editor(atoms, lattice, filename, elements, system):
+def clean_name(text, default):
+    """File name without extension, safe to download on any system."""
+    name = re.sub(r'[\\/:*?"<>|`\x00-\x1f]', "_", str(text or "")).strip(" .")
+    if name.lower().endswith(".cif"):
+        name = name[:-4].strip(" .")
+    return name[:100] or default
+
+
+def free_name(name, taken):
+    """``name``, or ``name_2``, ``name_3``… when it is taken already."""
+    used = {t.rsplit(".", 1)[0].lower() for t in taken}
+    if name.lower() not in used:
+        return name
+    stem = re.sub(r"_\d{1,3}$", "", name) or name
+    return next(f"{stem}_{n}" for n in itertools.count(2)
+                if f"{stem}_{n}".lower() not in used)
+
+
+def add_structure(model, name):
+    """Add the edited structure to the calculator as a file of its own."""
+    structure = Structure(
+        Lattice.from_parameters(*model["cell"]),
+        [dict(site["species"]) for site in model["sites"]],
+        [site["f"] for site in model["sites"]])
+    # Keep exactly this cell. The diffraction module standardizes on its own.
+    file = io.BytesIO(str(CifWriter(structure, symprec=None)).encode("utf-8"))
+    file.name = f"{name}.cif"
+    st.session_state["uploaded_files"] = [*(st.session_state.get("uploaded_files") or []), file]
+    st.session_state.setdefault("full_structures", {})[file.name] = structure
+
+
+def render_editor(atoms, lattice, filename, elements, system, taken):
     model = editor_model(atoms, lattice)
-    # Set when a new symmetry was applied in the browser. File-scoped as well.
-    system = st.session_state.get(f"se_rust_system_{filename}", system)
     locked = not st.session_state.get(f"se_override_{filename}", False)
-    # This file-scoped state is cleared on structure or cell-setting changes.
-    original_key = f"se_rust_original_{filename}"
-    original = st.session_state.get(original_key)
-    revision = _revision((model, original, system, locked))
-    key = f"se_wasm_{filename}"
+    revision = _revision((model, system, locked))
+    default_name = f"{filename.rsplit('.', 1)[0]}_edited"
+    name_key = f"se_rust_name_{filename}"
+    name = free_name(st.session_state.get(name_key, default_name), taken)
     settings = dict(
         wavelength=round(float(st.session_state.get("wavelength_value", 0.17889)) * 10, 7),
         neutron=str(st.session_state.get("diffraction_choice", "")).startswith("ND"),
         lo=float(st.session_state.get("two_theta_min", 5.0)),
         hi=min(179.9, float(st.session_state.get("two_theta_max", 125.0))),
     )
-    result = _workspace(key=key, model=model, original=original, revision=revision, settings=settings,
-                        system=system, locked=locked, default=None)
+    # The model stays the same after Apply, so the viewer keeps the edits, the
+    # view and the undo steps. ``added`` tells it which edits have arrived.
+    result = _workspace(key=f"se_wasm_{filename}", model=model, revision=revision, settings=settings,
+                        system=system, locked=locked, name=name,
+                        added=st.session_state.get("se_edit_added"), default=None)
     if not result or result.get("revision") != revision:
         return
     # A v1 component retains its last value on later reruns, even on undo.
@@ -89,7 +125,7 @@ def render_editor(atoms, lattice, filename, elements, system):
         return
     st.session_state.se_last_edit = result["event"]
     try:
-        rows = edited_rows(result["model"], elements)
+        edited_rows(result["model"], elements)
         cell = result["model"]["cell"]
         if (len(cell) != 6 or not all(0.1 <= v <= 1e5 for v in cell[:3])
                 or not all(0.1 <= v <= 179.9 for v in cell[3:])):
@@ -97,30 +133,16 @@ def render_editor(atoms, lattice, filename, elements, system):
         ca, cb, cg = np.cos(np.radians(cell[3:]))
         if 1 + 2*ca*cb*cg - ca**2 - cb**2 - cg**2 <= 1e-12:
             raise ValueError("Cell angles must form a non-degenerate lattice.")
+        wanted = clean_name(result.get("name"), default_name)
+        name = free_name(wanted, taken)
+        add_structure(result["model"], name)
     except (ValueError, KeyError, TypeError) as exc:
         st.error(f"Cannot apply these edits. {exc}")
         return
-    systems = ("triclinic", "monoclinic", "orthorhombic", "tetragonal", "trigonal",
-               "hexagonal", "cubic", None)
-    if result.get("system", system) != system and result["system"] in systems:
-        system = st.session_state[f"se_rust_system_{filename}"] = result["system"]
-    # Previous Wyckoff equivalences no longer hold after moving a single site.
-    # Clear the table's widget values before they can override the new rows.
-    for k in list(st.session_state):
-        if any(k.startswith(f"se_{field}_{filename}_") for field in ("x", "y", "z", "el", "occ")):
-            del st.session_state[k]
-    if not np.allclose(cell, model["cell"], atol=1e-10, rtol=0):
-        names = ("a", "b", "c", "alpha", "beta", "gamma")
-        st.session_state[f"se_lat_{filename}"] = dict(zip(names, cell))
-        if system and system != "triclinic":
-            st.session_state[f"se_override_{filename}"] = not result.get("locked", False)
-        for field in names:
-            st.session_state.pop(f"se_{field}_{filename}", None)
-    st.session_state[f"se_unique_{filename}"] = False
-    if original is None:
-        st.session_state[original_key] = model
-    st.session_state.se_atoms = rows
-    st.session_state.se_edit_applied = True
+    st.session_state[name_key] = wanted
+    st.session_state.se_edit_added = result["event"]
+    st.session_state.se_edit_applied = f"{name}.cif"
+    st.session_state.se_keep_selected = filename
     st.rerun()
 
 

@@ -11,7 +11,7 @@
 
 ### Rust viewer and live powder patterns
 
-Run the full app with `python -m streamlit run app.py`, load the SrTiO₃ example and choose **Visualization → Edit atoms**. Drag an atom or edit its species, occupancy or unit cell to compare the original and edited XRD or neutron pattern in real time. Click **Apply edits** to use the result in the existing structure tools. The live preview uses a single wavelength. The full diffraction controls remain available for detailed calculations.
+Run the full app with `python -m streamlit run app.py`, load the SrTiO₃ example and choose **Visualization → Edit atoms**. Drag an atom or edit its species, occupancy or unit cell to compare the original and edited XRD or neutron pattern in real time. Give the result a name and click **Apply edits** to add it to the calculation as a new structure. The live preview uses a single wavelength. The full diffraction controls remain available for detailed calculations.
 
 See the [Rust workspace guide](rust-ui/README.md) for the browser-only version, GitHub Pages deployment, the Windows installer build and verification commands.
 

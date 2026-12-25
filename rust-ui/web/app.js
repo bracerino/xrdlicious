@@ -1,6 +1,6 @@
 import { configure } from "./live.js";
 import { $, init, embedded, run, message, save } from "./common.js";
-import { loadEditor, crystalSystem } from "./editor.js";
+import { loadEditor, applied } from "./editor.js";
 import { plot } from "./plot.js";
 import { sourceMenu } from "./sources.js";
 
@@ -135,7 +135,7 @@ function standalone(){
 // send a model back only when the user explicitly applies an edit.
 function connect(){
   document.body.classList.add("embedded");
-  let revision, model, lastSettings;
+  let revision, model, lastSettings, sent, suggested;
   const send=(type,data)=>parent.postMessage({isStreamlitMessage:true,type:"streamlit:"+type,...data},location.origin);
   const resize=()=>send("setFrameHeight",{height:document.querySelector("main").offsetHeight+4});
   new ResizeObserver(resize).observe(document.querySelector("main"));
@@ -146,19 +146,25 @@ function connect(){
       lastSettings=JSON.stringify(args.settings);
       configure(args.settings);
     }
+    if (args.name && args.name!==suggested) $("newName").value=suggested=args.name;
+    if (sent && args.added===sent.event) { applied(sent.model); sent=null; }
     if (args.revision===revision) return;
     revision=args.revision;
     message();
     if (args.model) {
       show("structure");
       model=args.model;
-      loadEditor(model, updated=>{ model=updated; },args.system,args.locked,args.original);
+      loadEditor(model, updated=>{ model=updated; },args.system,args.locked);
     } else {
       show("data");plot(args.series,args.x,args.y,args.bounds,args.powder);
     }
     resize();
   });
-  $("apply").onclick=()=>send("setComponentValue",{value:{model,revision,system:crystalSystem() ?? null,locked:$("lock").checked,event:crypto.getRandomValues(new Uint32Array(4)).join("-")},dataType:"json"});
+  $("apply").onclick=()=>{
+    sent={model,event:crypto.getRandomValues(new Uint32Array(4)).join("-")};
+    send("setComponentValue",{value:{...sent,revision,name:$("newName").value},dataType:"json"});
+  };
+  $("newName").onkeydown=e=>{ if (e.key==="Enter" && !$("apply").disabled) $("apply").click(); };
   send("componentReady",{apiVersion:1});
 }
 await init();
